@@ -1,0 +1,10103 @@
+import { createEntity, getEntityById, entityRegistry, currentTick, getEntitiesInRadius, getEntityAtTile, getEntityAtTileByProp, setSpatialZoneSize, tileEntityMap, globalWallCoords, globalRoadCoords, getTileKey, registerEntitySpatial } from "./engine.js";
+import { MAP_WIDTH, MAP_HEIGHT, TILE_WATER, TILE_VOID } from "./world_gen.js";
+import {
+  recordWorldEvent,
+  allEvents,
+  getEventById,
+  OP_BIRTH,
+  OP_DEATH,
+  OP_ATTACK,
+  OP_AMPUTATION,
+  OP_FEED,
+  OP_SPROUT,
+  OP_RELATION,
+  OP_DIALOGUE,
+  OP_HUG,
+  OP_KISS,
+  OP_PRAISE,
+  OP_INSULT,
+  OP_SPIT,
+  OP_SHOVE,
+  OP_HUMILIATE,
+  OP_PROPOSAL_ACCEPTED,
+  OP_PROPOSAL_REJECTED,
+  OP_LIE,
+  OP_MINE,
+  OP_CHOP,
+  OP_BUILD,
+  OP_PICKUP,
+  OP_DROP,
+  OP_CRAFT,
+  OP_PLANT,
+  OP_HARVEST,
+  OP_FORGET
+} from "./event_log.js";
+import { vocabulario } from "./vocabulario.js";
+
+export let activeWorld = null;
+export function setActiveWorld(w) {
+  activeWorld = w;
+}
+
+export function isLandTile(x, y) {
+  if (!activeWorld || !activeWorld.map) return true;
+  if (x < 0 || x >= MAP_WIDTH || y < 0 || y >= MAP_HEIGHT) return false;
+  const t = activeWorld.map[y * MAP_WIDTH + x];
+  return t !== TILE_WATER && t !== TILE_VOID;
+}
+
+// Configurable macro-chunk zone size (tiles per zone side)
+export let currentZoneSize = 8;
+export function getZoneSize() {
+  return currentZoneSize;
+}
+export function setZoneSize(sz) {
+  currentZoneSize = Math.max(2, Math.min(64, parseInt(sz, 10) || 8));
+  setSpatialZoneSize(currentZoneSize);
+}
+
+// ---------------------------------------------------------------------------
+// 0. Energy Cost Multipliers Based on Physical Condition & Color Similarity
+// ---------------------------------------------------------------------------
+
+export function getDamagedEnergyMultiplier(condition, maxCondition = 100) {
+  if (condition >= maxCondition) return 1.0;
+  const ratio = Math.max(0, condition) / Math.max(1, maxCondition);
+  return 1.0 + 4.0 * Math.pow(1.0 - ratio, 2);
+}
+
+export function getColorSimilarityBoost(colorA, colorB) {
+  if (colorA === undefined || colorB === undefined) return 1.0;
+  const rA = (colorA >> 16) & 0xff;
+  const gA = (colorA >> 8) & 0xff;
+  const bA = colorA & 0xff;
+
+  const rB = (colorB >> 16) & 0xff;
+  const gB = (colorB >> 8) & 0xff;
+  const bB = colorB & 0xff;
+
+  const diff = Math.hypot(rA - rB, gA - gB, bA - bB);
+  return diff < 80 ? 1.1 : 1.0;
+}
+
+export function generateRandomDietaryPreferences() {
+  const parts = ["leg", "arm", "organ", "bone", "meat", "eye", "wings"];
+  const speciesList = ["human", "wolf", "cat", "bear", "goblin", "bat", "serpent", "dragon", "oak", "willow", "pine"];
+
+  const likes = [];
+  const dislikes = [];
+
+  const likedPart = parts[Math.floor(Math.random() * parts.length)];
+  const likedSpecies = speciesList[Math.floor(Math.random() * speciesList.length)];
+  likes.push({ type: "part", value: likedPart, bonus: 1.4 });
+  likes.push({ type: "species", value: likedSpecies, bonus: 1.5 });
+
+  const dislikedPart = parts[(parts.indexOf(likedPart) + 2) % parts.length];
+  dislikes.push({ type: "part", value: dislikedPart, penalty: 0.6 });
+
+  return { likes, dislikes };
+}
+
+/**
+ * Lifespan & Decay for items, food, severed parts, and excrement
+ */
+export function createLifespanProp(maxSeconds = 120.0) {
+  return {
+    age: 0,
+    maxAge: maxSeconds,
+    effect(ent, dt) {
+      this.age += (dt !== undefined ? dt : 1.0);
+      if (this.age >= this.maxAge) {
+        ent.destroyed = true;
+      }
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 1. Respiration & Vital Organs
+// ---------------------------------------------------------------------------
+
+/**
+ * Terrestrial Property (Land Dweller / Walker)
+ */
+export function createTerrestrialProp() {
+  return {
+    type: "terrestrial",
+    struggleTimer: 0,
+    effect(ent, dt, world) {
+      if (!ent.properties.life || !world) return;
+      const isFlying = !!ent.properties.flying || ent.properties.wings?.flying === true;
+      const isAquatic = !!ent.properties.aquatic;
+      const inWater = world.getTile(ent.x, ent.y) === 2;
+
+      // Terrestrial creatures in water suffer drowning / water exhaustion, but have a tiny chance to learn swimming!
+      if (inWater && !isFlying && !isAquatic) {
+        ent.properties.life.energy = Math.max(0, ent.properties.life.energy - dt * 25.0);
+        ent.combatFlash = 1;
+
+        // Minuscule chance to learn how to swim while in water!
+        this.struggleTimer = (this.struggleTimer || 0) + dt;
+        if (this.struggleTimer > 3.0 && Math.random() < 0.003 * dt) {
+          ent.properties.aquatic = createAquaticProp();
+          recordWorldEvent({
+            type: "SPROUT",
+            primaryEntityId: ent.id,
+            location: { x: ent.x, y: ent.y },
+            description: `${ent.properties.name} superou o pânico das águas e aprendeu a nadar com destreza!`,
+            tick: currentTick,
+            timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null
+          });
+        }
+      } else {
+        this.struggleTimer = 0;
+      }
+    }
+  };
+}
+
+
+/**
+ * Scatological Trait: Consumes feces with happiness, admires others who do the same
+ */
+export function createScatologicalProp() {
+  return {
+    name: "Escatológico",
+    description: "Sente prazer ao consumir dejetos e admira criaturas com hábitos semelhantes.",
+    effect(ent, dt) {}
+  };
+}
+
+/**
+ * Aquatic Property (Water Dweller / Swimmer)
+ */
+export function createAquaticProp() {
+  return {
+    type: "aquatic",
+    effect(ent, dt, world) {
+      if (!ent.properties.life || !world) return;
+      const isFlying = !!ent.properties.flying || ent.properties.wings?.flying === true;
+      const isTerrestrial = !!ent.properties.terrestrial;
+      const inWater = world.getTile(ent.x, ent.y) === 2;
+
+      // Pure aquatic creatures stranded on dry land suffer suffocation / desiccation
+      if (!inWater && !isFlying && !isTerrestrial) {
+        ent.properties.life.energy = Math.max(0, ent.properties.life.energy - dt * 60.0);
+        ent.combatFlash = 2;
+      }
+    }
+  };
+}
+
+/**
+ * Flying Property (Aerial Mobility - passes over all terrain including water and mountains)
+ */
+export function createFlyingProp(speedBonus = 2.0) {
+  return {
+    type: "flying",
+    flying: true,
+    speedBonus,
+    effect(ent, dt, world) {
+      // Soars above all terrains effortlessly
+    }
+  };
+}
+
+/**
+ * Life / Basal Metabolic Energy, Age & Biological Lineage
+ */
+export function createLifeProp(energy = 4000, max = 4000, basalRate = 1.8, initialAge = 1440.0, fatherId = null, motherId = null) {
+  return {
+    energy,
+    max,
+    basalRate,
+    age: initialAge,
+    fatherId,
+    motherId,
+    childrenIds: [],
+    isSleeping: false,
+    effect(ent, dt, world, entities) {
+      // Check if entity is currently inside their completed private home/house (O(1) Spatial Hash Lookup)
+      let inOwnHouse = false;
+      const tileEnts = tileEntityMap.get(`${ent.x}_${ent.y}`);
+      if (tileEnts) {
+        for (const e of tileEnts) {
+          if (!e.destroyed && e.properties?.house?.isCompleted) {
+            if (e.properties.house.ownerId === ent.id || e.properties.house.partnerId === ent.id) {
+              inOwnHouse = true;
+              break;
+            }
+          }
+        }
+      }
+
+      // Bedtime & Fatigue Sleep Trigger (Only sleep if night-time or critically exhausted <= 15% energy)
+      const isNight = world?.clock ? (world.clock.hour >= 21 || world.clock.hour < 5) : false;
+      const isExhausted = this.energy <= this.max * 0.15;
+
+      if (!this.isSleeping && (this.energy <= 10 || isExhausted || (isNight && (inOwnHouse || this.energy <= this.max * 0.60)))) {
+        this.isSleeping = true;
+        ent.emote = 8; // Emote_Sleeping.png
+      }
+
+      // Sleeping Restoration (Energy regenerates while sleeping)
+      if (this.isSleeping) {
+        ent.emote = 8; // Emote_Sleeping.png
+        this._sleepTimer = (this._sleepTimer || 0) + dt;
+
+        const stomach = ent.properties.stomach;
+        const brain = ent.properties.brain;
+
+        // Fonte 1: Comida no estômago (se tiver comida)
+        if (stomach && stomach.items && stomach.items.length > 0) {
+          const sleepDigestionSpeed = inOwnHouse ? 4.0 : 3.0;
+          for (let i = stomach.items.length - 1; i >= 0; i--) {
+            const item = stomach.items[i];
+            const efficiency = (stomach.diet && stomach.diet[item.foodType] !== undefined) ? stomach.diet[item.foodType] : 1.0;
+            const energyExtracted = ((item.nutrition / item.totalTurns) * efficiency) * sleepDigestionSpeed * dt * 2.5;
+            this.energy = Math.min(this.max, this.energy + energyExtracted);
+
+            // Surplus converted to fat when near max energy
+            if (this.energy >= this.max * 0.90) {
+              stomach.fatSurplus = (stomach.fatSurplus || 0) + energyExtracted * 0.3;
+              if (stomach.fatSurplus >= 1500 && (stomach.fatUnits || 0) < (stomach.maxFatUnits || 6)) {
+                stomach.fatSurplus -= 1500;
+                stomach.fatUnits = (stomach.fatUnits || 0) + 1;
+              }
+            }
+
+            item.remainingTurns -= dt * sleepDigestionSpeed;
+            if (item.remainingTurns <= 0) {
+              const finishedItem = stomach.items.splice(i, 1)[0];
+              stomach.waste = (stomach.waste || 0) + (finishedItem.nutrition || 1000);
+              if (finishedItem.seed) {
+                if (!stomach.pendingSeeds) stomach.pendingSeeds = [];
+                stomach.pendingSeeds.push(finishedItem.seed);
+              }
+              if (stomach.waste >= (stomach.wasteThreshold || 450)) {
+                stomach.waste -= (stomach.wasteThreshold || 450);
+                if (entities && world) {
+                  const seedToPass = stomach.pendingSeeds && stomach.pendingSeeds.length > 0 ? stomach.pendingSeeds.shift() : null;
+                  const poop = createPoopEntity(ent.x, ent.y, seedToPass);
+                  entities.push(poop);
+                }
+              }
+            }
+          }
+        }
+        // Fonte 2: Gordura (se não tiver comida)
+        else if (stomach && (stomach.fatUnits || 0) > 0) {
+          if (!this._fatBurnTick || currentTick - this._fatBurnTick > 60) {
+            stomach.fatUnits--;
+            this._fatBurnTick = currentTick;
+          }
+          const burnRate = (this.max * 0.50) / 10.0;
+          this.energy = Math.min(this.max, this.energy + burnRate * dt);
+        }
+        // Fonte 3: Descanso natural
+        else {
+          const naturalRestRate = (this.max / 10.0);
+          this.energy = Math.min(this.max, this.energy + naturalRestRate * dt);
+        }
+
+        // Home healing benefit for brain when sleeping in own house (requires being fed)
+        const isFed = (stomach && stomach.items && stomach.items.length > 0) || this.energy > this.max * 0.50;
+        if (inOwnHouse && brain && isFed && brain.condition < brain.maxCondition) {
+          brain.condition = Math.min(brain.maxCondition, brain.condition + dt * 0.8);
+        }
+
+        // Wake up naturally after becoming rested or when day breaks
+        const isDayTime = world?.clock ? (world.clock.hour >= 6 && world.clock.hour < 20) : true;
+        const wakeThreshold = (isDayTime && !inOwnHouse) ? this.max * 0.70 : this.max * 0.90;
+        if ((this.energy >= wakeThreshold || (isDayTime && this.energy >= this.max * 0.50)) && (this._sleepTimer || 0) >= 6.0) {
+          this.isSleeping = false;
+          this._sleepTimer = 0;
+          this._brainSacrificeDone = false;
+          ent.emote = 2; // Happy
+        }
+      } else {
+        this._sleepTimer = 0;
+        this._brainSacrificeDone = false;
+        // Normal awake basal metabolic drain (criatura NÃO regenera energia acordada)
+        this.energy = Math.max(0, this.energy - (dt !== undefined ? dt : 1.0) * this.basalRate);
+      }
+    }
+  };
+}
+
+/**
+ * Monogamy & Romantic Pair Bonding Property
+ */
+export function createMonogamyProp(partnerId = null, autoOrientation = true) {
+  return {
+    partnerId,
+    proposalCooldown: 0,
+    bondTick: null,
+    fidelity: 100,
+    autoOrientation,
+    effect(ent, dt) {
+      if (this.autoOrientation) {
+        if (!ent.properties.homosexual && !ent.properties.bisexual) {
+          applyRandomSexualOrientation(ent);
+        }
+        if (!ent.properties.skeptic && !ent.properties.gullible) {
+          applyRandomPersonalityPerks(ent);
+        }
+        this.autoOrientation = false;
+      }
+      if (this.proposalCooldown > 0) {
+        this.proposalCooldown = Math.max(0, this.proposalCooldown - (dt !== undefined ? dt : 1.0));
+      }
+    }
+  };
+}
+
+/**
+ * Homosexuality & Bisexuality Orientation Traits for Monogamous Relations
+ */
+export function createHomosexualProp() {
+  return {
+    type: "homosexual",
+    orientation: "homosexual"
+  };
+}
+
+export function createBisexualProp() {
+  return {
+    type: "bisexual",
+    orientation: "bisexual"
+  };
+}
+
+export function getCreatureGender(ent) {
+  if (!ent || !ent.properties) return "unknown";
+  const genType = ent.properties.genitalia?.type;
+  if (genType === "vagina" || genType === "female") return "female";
+  if (genType === "penis" || genType === "male") return "male";
+  if (ent.properties.render?.skin?.includes("_F.png")) return "female";
+  if (ent.properties.render?.skin?.includes("_M.png")) return "male";
+  return "unknown";
+}
+
+export function isSexuallyCompatible(proposer, recipient) {
+  const pGender = getCreatureGender(proposer);
+  const rGender = getCreatureGender(recipient);
+  if (pGender === "unknown" || rGender === "unknown") return true;
+
+  const isSameGender = (pGender === rGender);
+
+  // Proposer check
+  const pIsHomo = !!proposer.properties?.homosexual;
+  const pIsBi = !!proposer.properties?.bisexual;
+
+  if (pIsHomo && !isSameGender) return false;
+  if (!pIsHomo && !pIsBi && isSameGender) return false; // Default heterosexual
+
+  // Recipient check
+  const rIsHomo = !!recipient.properties?.homosexual;
+  const rIsBi = !!recipient.properties?.bisexual;
+
+  if (rIsHomo && !isSameGender) return false;
+  if (!rIsHomo && !rIsBi && isSameGender) return false; // Default heterosexual
+
+  return true;
+}
+
+export function rollCreatureGender() {
+  return Math.random() < 0.5 ? "female" : "male";
+}
+
+export function rollCreatureOrientation() {
+  const r = Math.random();
+  if (r < 0.82) return "heterosexual";
+  if (r < 0.92) return "bisexual";
+  return "homosexual";
+}
+
+export function rollCreatureTraits() {
+  const traits = {};
+  if (Math.random() < 0.10) traits.violent = true;
+  else if (Math.random() < 0.10) traits.pacifist = true;
+
+  if (Math.random() < 0.03) traits.scatological = true;
+  if (Math.random() < 0.18) traits.industrious = true;
+  if (Math.random() < 0.15) traits.brave = true;
+  if (Math.random() < 0.20) traits.curious = true;
+  if (Math.random() < 0.15) traits.creative = true;
+
+  return traits;
+}
+
+export function getBirthDateData(world = null) {
+  const day = (world?.clock?.day) || 1;
+  const hour = (world?.clock?.hour !== undefined) ? world.clock.hour : Math.floor(Math.random() * 24);
+  const minute = (world?.clock?.minute !== undefined) ? world.clock.minute : Math.floor(Math.random() * 60);
+  return {
+    day,
+    hour,
+    minute,
+    tick: currentTick,
+    year: Math.floor(day / 365) + 1
+  };
+}
+
+export function rollRandomSexualOrientation() {
+  return rollCreatureOrientation();
+}
+
+export function applyRandomSexualOrientation(ent) {
+  if (!ent || !ent.properties) return;
+  const orient = rollCreatureOrientation();
+  if (orient === "bisexual") ent.properties.bisexual = createBisexualProp();
+  else if (orient === "homosexual") ent.properties.homosexual = createHomosexualProp();
+}
+
+export const SPECIES_SPEED_MULTIPLIERS = {
+  cat: 1.45,
+  deer: 1.40,
+  bat: 1.40,
+  wolf: 1.35,
+  dragon: 1.30,
+  mountain_goat: 1.25,
+  goat: 1.25,
+  elf: 1.25,
+  lizard: 1.20,
+  spider: 1.20,
+  goblin: 1.10,
+  boar: 1.10,
+  orc: 1.05,
+  human: 1.0,
+  dwarf: 0.90,
+  scorpion: 0.90,
+  bear: 0.85,
+  serpent: 1.0 // dynamically adjusted: 1.4 in water, 0.55 on land
+};
+
+/**
+ * Liar Trait (Dishonesty, Deception & Fabricated Rumors)
+ * type: "manipulator" (deliberately deceives) | "believer" (misinformed victim spreading heard lie)
+ */
+export function createLiarProp(type = "manipulator", dishonesty = 0.85, originalLiarId = null) {
+  return {
+    type,
+    dishonesty,
+    lieCount: 0,
+    originalLiarId,
+    liesSpread: []
+  };
+}
+
+/**
+ * Skeptic Perk (High resistance to lies and unverified rumors)
+ */
+export function createSkepticProp(doubtBonus = 0.35) {
+  return {
+    type: "skeptic",
+    doubtBonus
+  };
+}
+
+/**
+ * Gullible Perk (High susceptibility to lies and manipulative gossip)
+ */
+export function createGullibleProp(trustBonus = 0.35) {
+  return {
+    type: "gullible",
+    trustBonus
+  };
+}
+export function createTraitorProp() {
+  return {
+    name: "Traíra",
+    type: "traitor",
+    description: "Dissimulado e infiel. Tende a trair parceiros, furtar itens alheios e mentir sem culpa."
+  };
+}
+
+export function createStressedProp() {
+  return {
+    name: "Estressado",
+    type: "stressed",
+    description: "Ansioso e impaciente. Reage negativamente a conflitos com maior perda de humor."
+  };
+}
+
+export function createCalmProp() {
+  return {
+    name: "Calmo",
+    type: "calm",
+    description: "Sereno e amigável. Tem alta paciência, boa diplomacia e bônus em conversas."
+  };
+}
+
+export function createDoorEntity(x, y, ownerIds = []) {
+  return createEntity({
+    name: "Clan Gate",
+    structure: {
+      condition: 1500,
+      maxCondition: 1500,
+      defense: 30
+    },
+    woodCost: 2,
+    render: {
+      skin: "Feature_Door_Closed.png",
+      color: 0xffb48250,
+      backcolor: 0xff322010
+    },
+    door: {
+      isOpen: false,
+      owners: [...ownerIds],
+      autoCloseTimer: 0,
+      open() {
+        this.isOpen = true;
+        this.autoCloseTimer = 10.0;
+      },
+      close() {
+        this.isOpen = false;
+        this.autoCloseTimer = 0;
+      }
+    },
+    effect(ent, dt, world, entities) {
+      if (this.door && this.door.isOpen) {
+        this.door.autoCloseTimer -= dt;
+        if (this.door.autoCloseTimer <= 0) {
+          // 5% chance to remain forgotten open
+          if (Math.random() > 0.05) {
+            this.door.close();
+          } else {
+            this.door.autoCloseTimer = 15.0; // Forgot open
+          }
+        }
+      }
+    }
+  }, x, y);
+}
+
+export function createTorchItem(ownerId = null) {
+  return {
+    name: "Torch",
+    itemType: "torch",
+    resourceType: "torch",
+    skin: "Item_Torch.png",
+    isLit: true,
+    fuel: 240, // Lasts 240s = 24 in-game night hours (~2 full nights)
+    maxFuel: 240,
+    ownerId: ownerId
+  };
+}
+
+export function createTorchEntity(x, y, ownerId = null) {
+  const sz = currentZoneSize || 8;
+  const torchRadius = Math.max(2.0, sz * 0.25);
+  return createEntity({
+    name: "Standing Torch",
+    structure: {
+      condition: 800,
+      maxCondition: 800,
+      defense: 10
+    },
+    render: {
+      skin: "Item_Torch.png",
+      color: 0xffffffff,
+      backcolor: 0x00000000
+    },
+    torch: {
+      isLit: true,
+      fuel: 480,
+      maxFuel: 480,
+      ownerId: ownerId,
+      radius: torchRadius
+    },
+    effect(ent, dt, world, entities) {
+      if (this.torch && this.torch.isLit) {
+        const curHour = world?.clock ? (world.clock.hour + (world.clock.minute || 0) / 60) : 12;
+        const isNight = (curHour >= 17.5 || curHour < 5.8);
+        if (isNight) {
+          this.torch.fuel = Math.max(0, (this.torch.fuel || 480) - dt);
+          if (this.torch.fuel <= 0) {
+            this.torch.isLit = false;
+          }
+        }
+      }
+    }
+  }, x, y);
+}
+
+export function createCampfireEntity(x, y, ownerId = null) {
+  const sz = currentZoneSize || 8;
+  const campfireRadius = sz; // 1 full zone coverage
+  return createEntity({
+    name: "Campfire",
+    structure: {
+      condition: 1500,
+      maxCondition: 1500,
+      defense: 15
+    },
+    woodCost: 3,
+    woodCurrent: 0,
+    isConstructed: false,
+    render: {
+      skin: "Feature_Campfire.png",
+      color: 0xffffffff,
+      backcolor: 0x00000000
+    },
+    campfire: {
+      isLit: false,
+      style: "wood",
+      fuel: 480, // Lasts 480s of night burning time (~4 nights)
+      maxFuel: 480,
+      radius: campfireRadius,
+      ownerId: ownerId
+    },
+    effect(ent, dt, world, entities) {
+      if (this.campfire && ent.isConstructed !== false) {
+        const curHour = world?.clock ? (world.clock.hour + (world.clock.minute || 0) / 60) : 12;
+        const isNight = (curHour >= 17.5 || curHour < 5.8);
+        if (isNight && (this.campfire.fuel || 0) > 0) {
+          this.campfire.isLit = true;
+          this.campfire.fuel = Math.max(0, (this.campfire.fuel || 480) - dt);
+          if (this.campfire.fuel <= 0) {
+            this.campfire.isLit = false;
+          }
+        } else {
+          this.campfire.isLit = false;
+        }
+      }
+    }
+  }, x, y);
+}
+
+export function createHouseEntity(x, y, ownerId = null, ownerName = null, style = "mixed", boneOwnerName = null) {
+  let condition = 5500;
+  let defense = 75;
+  let woodCost = 3;
+  let stoneCost = 2;
+  let boneCost = 0;
+  let color = 0xffe8d8c8;
+  let backcolor = 0xff402818;
+  let houseTypeLabel = "Casa";
+
+  if (style === "wood") {
+    condition = 3200;
+    defense = 45;
+    woodCost = 4;
+    stoneCost = 0;
+    boneCost = 0;
+    color = 0xffd4a373;
+    backcolor = 0xff3b271a;
+    houseTypeLabel = "Cabana de Madeira";
+  } else if (style === "stone") {
+    condition = 8500;
+    defense = 95;
+    woodCost = 0;
+    stoneCost = 4;
+    boneCost = 0;
+    color = 0xffcbd5e1;
+    backcolor = 0xff1e293b;
+    houseTypeLabel = "Castelo de Pedra";
+  } else if (style === "bone") {
+    condition = 4200;
+    defense = 65;
+    woodCost = 0;
+    stoneCost = 0;
+    boneCost = 4;
+    color = 0xfff4f1e8;
+    backcolor = 0xff2d2a24;
+    houseTypeLabel = boneOwnerName ? `Ossuário dos Restos de ${boneOwnerName}` : "Ossuário de Ossos";
+  }
+
+  const houseTitle = ownerName ? `${houseTypeLabel} de ${ownerName}` : houseTypeLabel;
+  return createEntity({
+    name: houseTitle,
+    species: "structure",
+    structure: {
+      condition: condition,
+      maxCondition: condition,
+      defense: defense
+    },
+    house: {
+      style: style, // "wood" | "stone" | "mixed" | "bone"
+      ownerId: ownerId,
+      ownerName: ownerName,
+      partnerId: null,
+      partnerName: null,
+      woodCost: woodCost,
+      stoneCost: stoneCost,
+      boneCost: boneCost,
+      woodCurrent: 0,
+      stoneCurrent: 0,
+      boneCurrent: 0,
+      isCompleted: false,
+      foodStorage: [] // Stored home food reserves (up to 6 foods)
+    },
+    blocking: true,
+    render: {
+      skin: "Overworld_House.png",
+      color: color,
+      backcolor: backcolor
+    }
+  }, x, y);
+}
+
+/**
+ * Warehouse / Central Clan Stockpile Building (Grande Armazém do Clã)
+ * Broad central structure storing materials (wood, stone, bones), tools, weapons, and artifacts (non-food, non-feces).
+ */
+export function createWarehouseEntity(x, y, group = null) {
+  const gName = group?.name || "Clã";
+  return createEntity(
+    {
+      name: `Grande Armazém de ${gName}`,
+      species: "structure",
+      warehouse: {
+        groupId: group?.id || null,
+        groupName: gName,
+        items: [],
+        woodCost: 4,
+        stoneCost: 4,
+        woodCurrent: 0,
+        stoneCurrent: 0,
+        isCompleted: false
+      },
+      structure: { condition: 12000, maxCondition: 12000, defense: 100 },
+      render: { skin: "Feature_Wood.png", color: 0xffd4a373, backcolor: 0xff3b271a },
+      blocking: true
+    },
+    x,
+    y
+  );
+}
+
+/**
+ * Water Well Building Entity (Poço de Água da Aldeia)
+ * Village infrastructure that provides fresh drinking water to settlers.
+ */
+export function createWaterWellEntity(x, y, group = null) {
+  const gName = group?.name || "Clã";
+  return createEntity(
+    {
+      name: `Poço de Água de ${gName}`,
+      species: "structure",
+      well: {
+        groupId: group?.id || null,
+        groupName: gName,
+        stoneCost: 4,
+        woodCost: 2,
+        stoneCurrent: 0,
+        woodCurrent: 0,
+        isCompleted: false
+      },
+      isWell: true,
+      structure: { condition: 8000, maxCondition: 8000, defense: 80 },
+      render: { skin: "Feature_Cauldron.png", color: 0xff3cbcfc, backcolor: 0xff284064 },
+      blocking: true
+    },
+    x,
+    y
+  );
+}
+
+/**
+ * Road / Paved Street Structure Entity (Rua de Barro Normal e Ponto de Encaixe)
+ * 2 Tipos:
+ * 1. Rua de Barro Normal: estrada convencional onde casas podem ser construídas nas bordas.
+ * 2. Ponto de Encaixe: nó de interligação viária onde NENHUMA casa/estrutura pode ser construída nas 4 tiles adjacentes.
+ */
+export function createRoadEntity(x, y, group = null, isSnapPoint = false) {
+  const gName = group?.name || "Território Neutro";
+  const name = isSnapPoint ? `Ponto de Encaixe de ${gName}` : `Rua de Barro de ${gName}`;
+  return createEntity(
+    {
+      name: name,
+      species: "structure",
+      road: {
+        groupId: group?.id || null,
+        groupName: gName,
+        speedBoost: 1.45,
+        isCompleted: true,
+        isSnapPoint: !!isSnapPoint
+      },
+      structure: { condition: 8000, maxCondition: 8000, defense: 60 },
+      render: {
+        skin: isSnapPoint ? "Feature_Pebbles.png" : "Feature_Stone_B.png",
+        color: isSnapPoint ? 0xffc8a060 : 0xffa88564,
+        backcolor: 0x00000000
+      },
+      blocking: false
+    },
+    x,
+    y
+  );
+}
+
+export function isRoadTile(x, y) {
+  return globalRoadCoords.has(getTileKey(x, y));
+}
+
+export function isSnapPointTile(x, y) {
+  const tk = getTileKey(x, y);
+  const bucket = tileEntityMap.get(tk);
+  if (!bucket || bucket.size === 0) return false;
+  for (const ent of bucket) {
+    if (!ent.destroyed && ent.properties?.road?.isSnapPoint) return true;
+  }
+  return false;
+}
+
+/**
+ * Checks if the specified tile (x, y) has any orthogonal adjacent tile that is a snap point.
+ * Snap Point rule: houses and other structures (excluding roads/snap points) CANNOT be built on the 4 tiles adjacent to a snap point.
+ */
+export function isAdjacentToSnapPoint(x, y, group = null) {
+  const offsets = [{ dx: 1, dy: 0 }, { dx: -1, dy: 0 }, { dx: 0, dy: 1 }, { dx: 0, dy: -1 }];
+  for (const off of offsets) {
+    const nx = x + off.dx;
+    const ny = y + off.dy;
+
+    // 1. Check active snap point entity in world
+    if (isSnapPointTile(nx, ny)) return true;
+
+    // 2. Check planned road blueprints
+    if (group && group._plannedRoads) {
+      if (group._plannedRoads.some(r => r.isSnapPoint && r.x === nx && r.y === ny)) {
+        return true;
+      }
+    } else if (activeWorld && activeWorld.groups) {
+      for (const g of activeWorld.groups) {
+        if (g._plannedRoads && g._plannedRoads.some(r => r.isSnapPoint && r.x === nx && r.y === ny)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Checks if the specified tile (x, y) is orthogonally adjacent to at least one normal road tile.
+ */
+export function isAdjacentToNormalRoad(x, y, group = null) {
+  return isNearNormalRoad(x, y, group, 1);
+}
+
+/**
+ * Checks if the specified tile (x, y) is within maxDist (1 to 3 tiles) of at least one normal road tile.
+ */
+export function isNearNormalRoad(x, y, group = null, maxDist = 3) {
+  for (let r = 1; r <= maxDist; r++) {
+    for (let dy = -r; dy <= r; dy++) {
+      for (let dx = -r; dx <= r; dx++) {
+        if (Math.abs(dx) !== r && Math.abs(dy) !== r) continue;
+        const nx = x + dx;
+        const ny = y + dy;
+
+        // 1. Check active normal road entity in world
+        if (isRoadTile(nx, ny) && !isSnapPointTile(nx, ny)) return true;
+
+        // 2. Check planned normal road in group blueprints
+        if (group && group._plannedRoads) {
+          if (group._plannedRoads.some(r => !r.isSnapPoint && r.x === nx && r.y === ny)) {
+            return true;
+          }
+        } else if (activeWorld && activeWorld.groups) {
+          for (const g of activeWorld.groups) {
+            if (g._plannedRoads && g._plannedRoads.some(r => !r.isSnapPoint && r.x === nx && r.y === ny)) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+export function applyRandomPersonalityPerks(ent, isFemale = null) {
+  if (!ent) return;
+  const p = ent.properties || ent;
+  const female = isFemale !== null ? isFemale : (getCreatureGender(ent) === "female");
+
+  // Traíra: maior chance em homens
+  const rTraitor = Math.random();
+  if (!female ? (rTraitor < 0.30) : (rTraitor < 0.10)) {
+    p.traira = createTraitorProp();
+  }
+
+  // Estressado / Calmo
+  const rMood = Math.random();
+  if (rMood < 0.16) {
+    p.estressado = createStressedProp();
+  } else if (rMood < 0.32) {
+    p.calmo = createCalmProp();
+  }
+
+  // Outros traços preexistentes
+  const rOther = Math.random();
+  if (rOther < 0.15) p.skeptic = createSkepticProp();
+  else if (rOther < 0.30) p.gullible = createGullibleProp();
+}
+
+/**
+ * Cellular / Tissue Body Regeneration (10 Energy : 1 Condition)
+ */
+export function createBodyRegenerationProp(rate = 1.0, maxRegenPerTick = 4, energyPerPoint = 10) {
+  return {
+    rate,
+    energyPerPoint,
+    maxRegenPerTick,
+    effect(ent) {
+      if (!ent.properties.life || ent.properties.life.energy < 300) return;
+
+      for (const [key, prop] of Object.entries(ent.properties)) {
+        if (prop && typeof prop.condition === "number" && typeof prop.maxCondition === "number") {
+          if (prop.condition < prop.maxCondition) {
+            const needed = prop.maxCondition - prop.condition;
+            const toHeal = Math.min(needed, this.maxRegenPerTick);
+            const energyCost = toHeal * this.energyPerPoint;
+
+            if (ent.properties.life.energy >= energyCost + 200) {
+              ent.properties.life.energy -= energyCost;
+              prop.condition = Math.min(prop.maxCondition, prop.condition + toHeal);
+            }
+          }
+        }
+      }
+    }
+  };
+}
+
+/**
+ * Stomach with Internal Capacity, Diet Efficiencies, Excretion, and Fat Reserves
+ */
+export function createStomachProp(capacity = 4, diet = { meat: 1.0, plant: 0.8, fruit: 1.2, organ: 1.1, bone: 0.3 }) {
+  return {
+    capacity,
+    items: [],
+    diet,
+    waste: 0,
+    wasteThreshold: 450, // Digesting 1-2 meals produces healthy feces / fertilizer
+    pendingSeeds: [],
+    fatUnits: 0,
+    maxFatUnits: 6,
+    fatSurplus: 0,
+    effect(ent, dt, world, entities) {
+      // Note: Energy restoration and fat burning are strictly handled during sleep in createLifeProp.
+      // The stomach holds food items in storage until the creature sleeps to digest them.
+    }
+  };
+}
+
+/**
+ * Bladder (Water Storage)
+ */
+export function createBladderProp(water = 1000, maxWater = 1000) {
+  return {
+    water,
+    maxWater
+  };
+}
+
+/**
+ * Kidney (Water consumption ratio per energy spent)
+ */
+export function createKidneyProp(ratio = 1.0) {
+  return {
+    ratio,
+    condition: 100,
+    maxCondition: 100,
+    nutrition: 500,
+    foodType: "organ",
+    effect(ent, dt) {
+      if (!ent.properties.bladder) return;
+
+      const mult = getDamagedEnergyMultiplier(this.condition, this.maxCondition);
+      // Exertion increases water consumption via perspiration / body heat
+      let exertionMult = 1.0;
+      if (ent.motor === 5 || ent.properties.combat?.inCombat) exertionMult += 0.8;
+      if (ent.motor === 1) exertionMult += 0.25;
+
+      const waterDrain = 1.35 * this.ratio * mult * exertionMult * dt;
+      ent.properties.bladder.water = Math.max(0, ent.properties.bladder.water - waterDrain);
+
+      if (ent.properties.bladder.water <= 0) {
+        if (ent.properties.life) {
+          ent.properties.life.energy = Math.max(0, ent.properties.life.energy - dt * 25.0);
+        }
+        if (ent.properties.brain) {
+          ent.properties.brain.condition = Math.max(0, ent.properties.brain.condition - dt * 0.75);
+        }
+      }
+    }
+  };
+}
+
+/**
+ * Heart (Pumps vital blood and oxygen to brain and organs)
+ */
+export function createHeartProp() {
+  return {
+    condition: 100,
+    maxCondition: 100,
+    nutrition: 900,
+    foodType: "organ",
+    effect(ent, dt) {
+      if (!ent.properties.brain) return;
+      // If heart is damaged, brain loses condition due to lack of blood supply
+      if (this.condition < 40) {
+        const dmg = (1.0 - (this.condition / 40)) * 2.0 * dt;
+        ent.properties.brain.condition = Math.max(0, ent.properties.brain.condition - dmg);
+      }
+    }
+  };
+}
+
+/**
+ * Liver (Detoxifies and aids in metabolism and cellular repair)
+ */
+export function createLiverProp() {
+  return {
+    condition: 100,
+    maxCondition: 100,
+    nutrition: 800,
+    foodType: "organ",
+    effect(ent, dt) {
+      // Intact liver passively cleanses and stabilizes body condition only when creature is nourished
+      const hasFood = ent.properties.stomach && ent.properties.stomach.items && ent.properties.stomach.items.length > 0;
+      const isFed = hasFood || (ent.properties.life && ent.properties.life.energy > ent.properties.life.max * 0.40);
+      if (this.condition >= 50 && isFed && ent.properties.brain && ent.properties.brain.condition < ent.properties.brain.maxCondition) {
+        ent.properties.brain.condition = Math.min(ent.properties.brain.maxCondition, ent.properties.brain.condition + dt * 0.10);
+      }
+    }
+  };
+}
+
+/**
+ * Intestines (Nutrient absorption efficiency and digestion throughput)
+ */
+export function createIntestineProp() {
+  return {
+    condition: 100,
+    maxCondition: 100,
+    nutrition: 700,
+    foodType: "organ"
+  };
+}
+
+/**
+ * Ear (Acoustic perception and hearing radius)
+ */
+export function createEarProp(side = "left") {
+  return {
+    side,
+    hearingRadius: 10,
+    condition: 100,
+    maxCondition: 100,
+    nutrition: 150,
+    foodType: "organ"
+  };
+}
+
+export function getMoodLabel(moodVal) {
+  const m = typeof moodVal === "number" ? moodVal : 0;
+  if (m >= 70) return `Euphoric (+${Math.round(m)})`;
+  if (m >= 25) return `Happy (+${Math.round(m)})`;
+  if (m >= -20) return `Serene (${Math.round(m)})`;
+  if (m >= -60) return `Anxious (${Math.round(m)})`;
+  return `Depressed (${Math.round(m)})`;
+}
+
+/**
+ * Brain (Quality, Short/Long-Term Memory, 8x8 Geographic Zones & Territorial Affinities, Object Memory, Dietary Preferences)
+ */
+export function createBrainProp(maxPath = 16, personality = { bravery: 0.7, curiosity: 0.8, aggression: 0.3 }, quality = 1.0, isExplorer = false) {
+  const shortCap = Math.max(4, Math.floor(quality * 10));
+  const objCap = isExplorer ? Infinity : Math.max(4, Math.floor(quality * 8));
+
+  return {
+    name: "Cérebro",
+    isBrain: true,
+    cannotAmputate: true,
+    quality,
+    maxPath,
+    path: [],
+    mood: 35, // Numeric mood counter (-100 to +100)
+    personality,
+    affinities: {}, // { [targetEntityId]: number }
+    preferences: generateRandomDietaryPreferences(),
+
+    // Short-term perception buffer (overwrites oldest entries)
+    shortTermMemory: [],
+    shortTermCapacity: shortCap,
+
+    // Long-term episodic memory (traumatic or joyful key events)
+    longTermMemory: [],
+
+    // 8x8 Geographic Zones Memory (Infinite)
+    geoMemory: {}, // { [zoneKey]: { zx, zy, affinity, timeSpent, lastVisitedTick } }
+    territoryZoneKey: null,
+
+    // Object / Resource Memory
+    objectMemory: [], // [{ entityId, name, foodType, nutrition, x, y, seenTick }]
+    objectCapacity: objCap,
+
+    addShortTerm(eventData) {
+      this.shortTermMemory.push({ tick: currentTick, ...eventData });
+      if (this.shortTermMemory.length > this.shortTermCapacity) {
+        this.shortTermMemory.shift();
+      }
+    },
+
+    addLongTerm(eventData) {
+      if (!this.longTermMemory.some(e => e.type === eventData.type && e.desc === eventData.desc)) {
+        this.longTermMemory.push({ tick: currentTick, ...eventData });
+      }
+    },
+
+    rememberObject(item) {
+      if (!item) return;
+      const itemId = item.id !== undefined ? item.id : item.entityId;
+      const idx = this.objectMemory.findIndex(m => (m.entityId === itemId || m.id === itemId));
+      if (idx >= 0) {
+        this.objectMemory[idx].x = item.x;
+        this.objectMemory[idx].y = item.y;
+        this.objectMemory[idx].seenTick = currentTick;
+        return;
+      }
+
+      const rec = {
+        entityId: itemId,
+        id: itemId,
+        name: item.properties?.name || item.name || "Object",
+        species: item.properties?.species || item.species || "item",
+        resourceType: item.properties?.resourceType || item.resourceType,
+        foodType: item.properties?.edible?.foodType || item.foodType,
+        nutrition: item.properties?.edible?.nutrition || item.nutrition || 0,
+        x: item.x,
+        y: item.y,
+        seenTick: currentTick
+      };
+
+      this.objectMemory.push(rec);
+      if (this.objectMemory.length > this.objectCapacity) {
+        this.objectMemory.shift();
+      }
+    },
+
+    forgetObject(entityId) {
+      this.objectMemory = this.objectMemory.filter(m => (m.entityId !== entityId && m.id !== entityId));
+    },
+
+    condition: 100,
+    maxCondition: 100,
+    nutrition: 800,
+    foodType: "organ",
+    effect(ent, dt, world, entities) {
+      if (ent.properties.life) {
+        const mult = getDamagedEnergyMultiplier(this.condition, this.maxCondition);
+        ent.properties.life.energy = Math.max(0, ent.properties.life.energy - dt * 2.0 * mult);
+      }
+
+      // 1. Geographic Zone Tracking
+      const zx = Math.floor(ent.x / currentZoneSize);
+      const zy = Math.floor(ent.y / currentZoneSize);
+      const zoneKey = `${zx}_${zy}`;
+
+      if (!this.geoMemory[zoneKey]) {
+        this.geoMemory[zoneKey] = { zx, zy, affinity: 0, timeSpent: 0, lastVisitedTick: currentTick };
+      }
+      const geo = this.geoMemory[zoneKey];
+      geo.timeSpent += dt;
+      geo.lastVisitedTick = currentTick;
+      geo.affinity = Math.min(100, geo.affinity + dt * 0.05);
+
+      const viewRange = ent.properties.eye_left?.viewRange || ent.properties.eye_right?.viewRange || 8;
+      const mySpecies = ent.properties.species || "creature";
+      const myColor = ent.properties.render?.color;
+
+      // 2. Scan Entities in Perception Range for Affinity, Memory & Object Memorization (Staggered every 3 ticks)
+      let allyAffinitySumInZone = 0;
+      if ((currentTick + ent.id) % 3 === 0) {
+        const nearbyVisible = getEntitiesInRadius(ent.x, ent.y, viewRange);
+
+        for (let i = 0; i < nearbyVisible.length; i++) {
+          const other = nearbyVisible[i];
+          if (other === ent || other.destroyed) continue;
+
+          const dist = Math.abs(other.x - ent.x) + Math.abs(other.y - ent.y);
+          if (dist > viewRange) continue;
+
+          // Remember visible food items in Object Memory
+          if (other.properties.edible) {
+            this.rememberObject(other);
+          }
+
+          // Process Living Creatures: Species & Color Affinity
+          if (other.properties.life) {
+            const otherSpecies = other.properties.species || "creature";
+            const isSameSpecies = otherSpecies === mySpecies;
+            const otherColor = other.properties.render?.color;
+
+            // Initial Encounter Affinity
+            if (this.affinities[other.id] === undefined) {
+              this.affinities[other.id] = isSameSpecies ? 15 : 0;
+            }
+
+            let currentAff = this.affinities[other.id];
+            const isSameClan = ent.properties.group && other.properties.group && ent.properties.group === other.properties.group;
+            const maxPassiveCap = isSameClan ? 75 : (isSameSpecies ? 55 : 40);
+
+            if (currentAff >= -40 && currentAff < maxPassiveCap) {
+              let gainRate = isSameClan ? (dt * 0.35) : (isSameSpecies ? (dt * 0.25) : (dt * 0.10));
+
+              if (!isSameSpecies) {
+                const colorBoost = getColorSimilarityBoost(myColor, otherColor);
+                gainRate *= colorBoost;
+              }
+
+              this.affinities[other.id] = Math.min(maxPassiveCap, currentAff + gainRate);
+            }
+
+            if (this.affinities[other.id] >= 20) {
+              allyAffinitySumInZone += this.affinities[other.id];
+            }
+          }
+        }
+      }
+
+      // Boost Zone Affinity when accompanied by trusted allies in this zone
+      if (allyAffinitySumInZone > 0) {
+        geo.affinity = Math.min(100, geo.affinity + dt * 0.08 * (allyAffinitySumInZone / 100));
+      }
+
+      // 3. Territorial Zone Demarcation for Territorial Creatures
+      const isTerritorial = (this.personality?.aggression || 0) >= 0.4 || ["wolf", "bear", "dragon", "goblin"].includes(mySpecies);
+      if (isTerritorial && geo.affinity >= 20) {
+        if (!this.territoryZoneKey || (this.geoMemory[this.territoryZoneKey]?.affinity || 0) < geo.affinity) {
+          this.territoryZoneKey = zoneKey;
+        }
+      }
+
+      // 4. Spontaneous Flashback from Long-Term Memory (Internal psychological reflection - quiet)
+      if (this.longTermMemory.length > 0 && Math.random() < 0.002) {
+        const mem = this.longTermMemory[Math.floor(Math.random() * this.longTermMemory.length)];
+        if (mem.type === "AMPUTATION" || mem.type === "ATTACK" || mem.type === "DEATH" || mem.type === "KILL_WITNESS") {
+          this.mood = Math.max(-100, this.mood - 12);
+          if (mem.secondaryEntityId && this.affinities[mem.secondaryEntityId] !== undefined) {
+            this.affinities[mem.secondaryEntityId] = Math.max(-100, this.affinities[mem.secondaryEntityId] - 2);
+          }
+        } else if (mem.type === "FEED" || mem.type === "BIRTH" || mem.type === "SPROUT" || mem.type === "KILL") {
+          this.mood = Math.min(100, this.mood + 12);
+          if (mem.secondaryEntityId && this.affinities[mem.secondaryEntityId] !== undefined) {
+            this.affinities[mem.secondaryEntityId] = Math.min(100, this.affinities[mem.secondaryEntityId] + 2);
+          }
+        }
+      }
+
+      // 5. Interpersonal Relationship Milestones (Friendship >= 65 or Hatred <= -65)
+      if (!this.affinityMilestones) this.affinityMilestones = {};
+      for (const [targetIdStr, affVal] of Object.entries(this.affinities)) {
+        const tId = parseInt(targetIdStr, 10);
+        const prevMilestone = this.affinityMilestones[tId] || "neutral";
+        if (affVal >= 65 && prevMilestone !== "friend") {
+          this.affinityMilestones[tId] = "friend";
+          const friend = entities?.find(e => e.id === tId && !e.destroyed);
+          if (friend && friend.properties.brain) {
+            const friendName = friend.properties.name || `Entity #${tId}`;
+            recordWorldEvent({
+              type: "RELATION",
+              primaryEntityId: ent.id,
+              secondaryEntityId: tId,
+              location: { x: ent.x, y: ent.y },
+              description: `${ent.properties.name} developed a deep bond of friendship with ${friendName} (affinity +${Math.round(affVal)})!`,
+              tick: currentTick
+            });
+          }
+        } else if (affVal <= -65 && prevMilestone !== "enemy") {
+          this.affinityMilestones[tId] = "enemy";
+          const enemy = entities?.find(e => e.id === tId && !e.destroyed);
+          if (enemy && enemy.properties.brain) {
+            const enemyName = enemy.properties.name || `Entity #${tId}`;
+            recordWorldEvent({
+              type: "RELATION",
+              primaryEntityId: ent.id,
+              secondaryEntityId: tId,
+              location: { x: ent.x, y: ent.y },
+              description: `${ent.properties.name} declared mortal hatred and rivalry against ${enemyName} (affinity ${Math.round(affVal)})!`,
+              tick: currentTick
+            });
+          }
+        }
+      }
+
+      // 6. Group Expulsion Check: Expelled if majority of group members dislike entity (affinity <= 0)
+      if (ent.properties.group && entities) {
+        const group = ent.properties.group;
+        let hateCount = 0;
+        let totalCount = 0;
+
+        for (const mid of group.members) {
+          if (mid !== ent.id) {
+            const mEnt = getEntityById(mid);
+            const m = (mEnt && !mEnt.destroyed) ? mEnt : null;
+            if (m && m.properties.brain) {
+              totalCount++;
+              if ((m.properties.brain.affinities?.[ent.id] || 0) <= 0) {
+                hateCount++;
+              }
+            }
+          }
+        }
+
+        if (totalCount >= 2 && hateCount > totalCount / 2) {
+          // Expelled from the group!
+          group.members = group.members.filter(id => id !== ent.id);
+          delete ent.properties.group;
+
+          recordWorldEvent({
+            type: "RELATION",
+            primaryEntityId: ent.id,
+            secondaryEntityId: group.id,
+            location: { x: ent.x, y: ent.y },
+            description: `${ent.properties.name} was expelled from faction '${group.name}' by vote of the majority!`,
+            tick: currentTick
+          });
+        }
+      }
+
+      // 7. Housing Dynamics (Teto Próprio, Bônus/Debuff de Moradia, Cura e Despensa de Alimentos)
+      if (ent.properties.group && entities) {
+        const ownHouse = getOwnHouse(ent.id, entities);
+        const hasCompletedHome = ownHouse && ownHouse.properties.house?.isCompleted;
+
+        // Periodic mood evaluation based on home ownership
+        if (Math.random() < 0.05) {
+          if (hasCompletedHome) {
+            this.mood = Math.min(100, (this.mood || 0) + 0.8); // Roof bonus (+Humor/Felicidade de ter um teto)
+          } else {
+            this.mood = Math.max(-100, (this.mood || 0) - 1.2); // Homeless debuff (-Humor/Tristeza de estar sem teto)
+          }
+        }
+
+        // Inside/At Home Perks (Cura acelerada e proteção dentro de casa)
+        if (hasCompletedHome && Math.abs(ownHouse.x - ent.x) + Math.abs(ownHouse.y - ent.y) <= 1) {
+          // Rapid Healing: Regenera partes feridas 3x mais rápido dentro do próprio teto
+          if (ent.properties.life && ent.properties.life.isSleeping && ent.properties.life.energy < ent.properties.life.max) {
+            ent.properties.life.energy = Math.min(ent.properties.life.max, ent.properties.life.energy + 2.5);
+          }
+          for (const [k, p] of Object.entries(ent.properties)) {
+            if (p && typeof p.condition === "number" && typeof p.maxCondition === "number" && p.condition < p.maxCondition) {
+              p.condition = Math.min(p.maxCondition, p.condition + 1.5);
+            }
+          }
+
+          // Pantry Management: Se estiver carregando comida e estiver em casa, guarda até 2 alimentos na despensa da casa
+          if (!ownHouse.properties.house.pantry) ownHouse.properties.house.pantry = [];
+          const pantry = ownHouse.properties.house.pantry;
+
+          for (const [k, p] of Object.entries(ent.properties)) {
+            if (k.startsWith("arm") && p && p.heldItem && (p.heldItem.resourceType === "meat" || p.heldItem.resourceType === "fruit" || p.heldItem.foodType)) {
+              if (pantry.length < 2) {
+                pantry.push({
+                  name: p.heldItem.name || "Food Reserve",
+                  resourceType: p.heldItem.resourceType || "meat",
+                  nutrition: p.heldItem.nutrition || 2000
+                });
+                p.heldItem = null;
+                recordWorldEvent({
+                  opcode: OP_DROP,
+                  type: "DROP",
+                  primaryEntityId: ent.id,
+                  location: { x: ownHouse.x, y: ownHouse.y },
+                  description: `${ent.properties.name} guardou uma reserva de alimento na despensa de sua casa!`,
+                  tick: currentTick,
+                  timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+                  metadata: { itemName: "Reserva de Alimento", house: ownHouse.properties.name }
+                });
+                break;
+              }
+            }
+          }
+
+          // Se a criatura estiver com fome em casa e houver comida na despensa, consome a reserva
+          const eRatio = ent.properties.life ? (ent.properties.life.energy / ent.properties.life.max) : 1.0;
+          if (eRatio <= 0.45 && pantry.length > 0 && ent.properties.stomach && ent.properties.stomach.items.length < ent.properties.stomach.capacity) {
+            const food = pantry.pop();
+            ent.properties.stomach.items.push({
+              name: food.name,
+              nutrition: food.nutrition || 2500,
+              foodType: food.resourceType === "fruit" ? "fruit" : "meat",
+              totalTurns: 60,
+              remainingTurns: 60
+            });
+            recordWorldEvent({
+              opcode: OP_FEED,
+              type: "FEED",
+              primaryEntityId: ent.id,
+              location: { x: ownHouse.x, y: ownHouse.y },
+              description: `${ent.properties.name} comeu de sua despensa caseira em ${ownHouse.properties.name}!`,
+              tick: currentTick,
+              timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+              metadata: { foodName: food.name }
+            });
+          }
+        }
+      }
+    }
+  };
+}
+
+/**
+ * Leg (Mobility for Bipeds/Humanoids, Attack with Kicks)
+ */
+export function createLegProp(side = "left", quality = 1.0, condition = 100, maxCondition = 100) {
+  return {
+    side,
+    quality,
+    condition,
+    maxCondition,
+    nutrition: 600,
+    foodType: "meat",
+    kickDamage: 250,
+    effect(ent, dt) {
+      if (ent.properties.life) {
+        const mult = getDamagedEnergyMultiplier(this.condition, this.maxCondition);
+        ent.properties.life.energy = Math.max(0, ent.properties.life.energy - dt * 1.0 * mult);
+      }
+    }
+  };
+}
+
+/**
+ * Paw (Limb for Beasts: locomotion + claws that boost attack and regrow over time, cannot hold items)
+ */
+export function createPawProp(side = "front_left", quality = 1.0, condition = 100, maxCondition = 100, clawsCount = 4, maxClaws = 4, clawDamage = 18) {
+  return {
+    side,
+    quality,
+    condition,
+    maxCondition,
+    clawsCount,
+    maxClaws,
+    clawDamage,
+    clawRegrowTimer: 0,
+    punchDamage: 12,
+    nutrition: 500,
+    foodType: "meat",
+    effect(ent, dt) {
+      if (ent.properties.life) {
+        const mult = getDamagedEnergyMultiplier(this.condition, this.maxCondition);
+        ent.properties.life.energy = Math.max(0, ent.properties.life.energy - dt * 0.7 * mult);
+
+        // Claws regrowth if any were lost and creature has sufficient energy
+        if (this.clawsCount < this.maxClaws && ent.properties.life.energy > 300) {
+          this.clawRegrowTimer = (this.clawRegrowTimer || 0) + dt;
+          if (this.clawRegrowTimer >= 20.0) { // Regrows 1 claw every 20s
+            this.clawRegrowTimer = 0;
+            this.clawsCount++;
+            ent.properties.life.energy -= 40;
+          }
+        }
+      }
+    }
+  };
+}
+
+/**
+ * Wings (Flight & Aerial Locomotion)
+ */
+export function createWingsProp(quality = 1.0, condition = 100, maxCondition = 100, energyCost = 22.0) {
+  return {
+    quality,
+    condition,
+    maxCondition,
+    flying: true,
+    energyCost,
+    nutrition: 800,
+    foodType: "meat",
+    effect(ent, dt) {
+      if (this.condition >= 25 && ent.properties.life && ent.properties.life.energy > 50) {
+        this.flying = true;
+        const mult = getDamagedEnergyMultiplier(this.condition, this.maxCondition);
+        ent.properties.life.energy = Math.max(0, ent.properties.life.energy - dt * this.energyCost * mult);
+      } else {
+        this.flying = false;
+      }
+    }
+  };
+}
+
+/**
+ * Arm & Hand (Used by Humanoids to hold weapons, tools, timber, stone, and food)
+ */
+export function createArmProp(side = "left", quality = 1.0, condition = 100, maxCondition = 100, heldItem = null) {
+  return {
+    side,
+    quality,
+    condition,
+    maxCondition,
+    heldItem,
+    punchDamage: 180,
+    nutrition: 500,
+    foodType: "meat",
+    effect(ent, dt) {
+      if (ent.properties.life) {
+        const mult = getDamagedEnergyMultiplier(this.condition, this.maxCondition);
+        ent.properties.life.energy = Math.max(0, ent.properties.life.energy - dt * 0.8 * mult);
+      }
+    }
+  };
+}
+
+// --- Unique Name & Lineage Generator via Vocabulário Library ---
+const usedBabyNames = new Set();
+
+export function getRandomVocabWord() {
+  const words = vocabulario.palavras;
+  if (!words || words.length === 0) return "Pioneiro";
+  for (let i = 0; i < 60; i++) {
+    const raw = words[Math.floor(Math.random() * words.length)];
+    if (raw && typeof raw === "string") {
+      const clean = raw.trim().replace(/[^a-zA-ZáéíóúâêôãõçÁÉÍÓÚÂÊÔÃÕÇ]/g, "");
+      if (clean.length >= 3 && clean.length <= 12) {
+        return clean.charAt(0).toUpperCase() + clean.slice(1).toLowerCase();
+      }
+    }
+  }
+  return "Pioneiro";
+}
+
+export function getMotherSurname(mother) {
+  if (mother.properties?.surname) return mother.properties.surname;
+
+  // Extract from name if name contains a surname
+  const rawName = (mother.properties?.name || "").replace(/,\s*the\s+\w+/i, "").trim();
+  const parts = rawName.split(/\s+/);
+  if (parts.length >= 2 && !["Jr", "Jr.", "the", "Filho", "Filha", "Matriarch", "Explorer", "Builder", "Miner", "Hunter", "Farmer"].includes(parts[parts.length - 1])) {
+    mother.properties.surname = parts[parts.length - 1];
+    return mother.properties.surname;
+  }
+
+  // Otherwise assign a lineage surname from vocabulario
+  const newSurname = getRandomVocabWord();
+  if (mother.properties) mother.properties.surname = newSurname;
+  return newSurname;
+}
+
+export function generateBabyName(mother, father = null, babyGender = "male", entities = []) {
+  const motherSurname = getMotherSurname(mother);
+  let firstName = "";
+  let isTribute = false;
+  let tributeTargetName = null;
+  let isFilho = false;
+  let isFilha = false;
+
+  // 1. Check special filho / filha inheritance (chance ~12%)
+  if (babyGender === "male" && father && Math.random() < 0.12) {
+    const fatherRaw = (father.properties.name || "Pai").replace(/,\s*the\s+\w+/i, "").replace(/\s+filho\b/i, "").replace(/\s+Jr\.?/i, "").trim();
+    const fatherFirstName = fatherRaw.split(/\s+/)[0];
+    const surname = father.properties.surname || motherSurname;
+    if (fatherFirstName && fatherFirstName.length >= 2) {
+      firstName = `${fatherFirstName} filho`;
+      isFilho = true;
+      tributeTargetName = father.properties.name;
+    }
+  } else if (babyGender === "female" && Math.random() < 0.12) {
+    const motherRaw = (mother.properties.name || "Mae").replace(/,\s*the\s+\w+/i, "").replace(/\s+filha\b/i, "").replace(/\s+Jr\.?/i, "").trim();
+    const motherFirstName = motherRaw.split(/\s+/)[0];
+    const surname = motherSurname;
+    if (motherFirstName && motherFirstName.length >= 2) {
+      firstName = `${motherFirstName} filha`;
+      isFilha = true;
+      tributeTargetName = mother.properties.name;
+    }
+  }
+
+  // 2. Tribute high-affinity friend/partner if available (and not filho/filha)
+  if (!firstName) {
+    const affinities = mother.properties?.brain?.affinities || {};
+    let bestPartner = null;
+    let highestAff = 59;
+
+    for (const [otherIdStr, aff] of Object.entries(affinities)) {
+      if (aff > highestAff) {
+        const other = getEntityById(parseInt(otherIdStr, 10));
+        if (other && other !== mother && !other.destroyed && other.properties?.name) {
+          highestAff = aff;
+          bestPartner = other;
+        }
+      }
+    }
+
+    if (bestPartner && Math.random() < 0.35) {
+      const friendRaw = (bestPartner.properties.name || "Friend")
+        .replace(/,\s*the\s+\w+/i, "")
+        .replace(/\s+Jr\.?/i, "")
+        .trim();
+      const friendFirstName = friendRaw.split(/\s+/)[0];
+      if (friendFirstName && friendFirstName.length >= 2) {
+        firstName = `${friendFirstName} Jr.`;
+        isTribute = true;
+        tributeTargetName = bestPartner.properties.name;
+      }
+    }
+  }
+
+  if (!firstName) {
+    firstName = getRandomVocabWord();
+  }
+
+  let finalName = `${firstName} ${motherSurname}`.trim();
+
+  // Guarantee global uniqueness
+  let attempts = 0;
+  while ((usedBabyNames.has(finalName) || (entities && entities.some(e => !e.destroyed && e.properties?.name === finalName))) && attempts < 25) {
+    attempts++;
+    const extraWord = getRandomVocabWord();
+    if (isFilho || isFilha || isTribute) {
+      finalName = `${firstName} ${extraWord} ${motherSurname}`.trim();
+    } else {
+      try {
+        const combined = vocabulario.combinar(firstName, extraWord, 'eufonia');
+        finalName = `${combined.charAt(0).toUpperCase() + combined.slice(1)} ${motherSurname}`;
+      } catch (e) {
+        finalName = `${firstName} ${extraWord} ${motherSurname}`.trim();
+      }
+    }
+  }
+
+  usedBabyNames.add(finalName);
+  return {
+    name: finalName,
+    isTribute: isTribute || isFilho || isFilha,
+    isFilho,
+    isFilha,
+    tributeTo: tributeTargetName,
+    surname: motherSurname
+  };
+}
+
+const usedGlobalNames = new Set();
+const usedWeaponNames = new Set();
+
+export function generateUniqueCreatureName(roleTitle = "Creature", species = "human") {
+  const firstName = getRandomVocabWord();
+  const surname = getRandomVocabWord();
+  let candidate = species === "human"
+    ? `${firstName} ${surname}, the ${roleTitle}`
+    : `${firstName} the ${roleTitle}`;
+
+  let attempts = 0;
+  while (usedGlobalNames.has(candidate) && attempts < 30) {
+    attempts++;
+    const extra = getRandomVocabWord();
+    try {
+      const combined = vocabulario.combinar(firstName, extra, 'eufonia');
+      const cFirst = combined.charAt(0).toUpperCase() + combined.slice(1);
+      candidate = species === "human"
+        ? `${cFirst} ${surname}, the ${roleTitle}`
+        : `${cFirst} the ${roleTitle}`;
+    } catch (e) {
+      candidate = `${firstName} ${extra} ${surname}, the ${roleTitle}`;
+    }
+  }
+
+  usedGlobalNames.add(candidate);
+  return { fullName: candidate, firstName, surname };
+}
+
+export function generateUniqueWeaponName(baseType = "Blade") {
+  const epithet = getRandomVocabWord();
+  let candidate = `${baseType} of ${epithet}`;
+
+  let attempts = 0;
+  while (usedWeaponNames.has(candidate) && attempts < 30) {
+    attempts++;
+    const epithet2 = getRandomVocabWord();
+    try {
+      const combined = vocabulario.combinar(epithet, epithet2, 'eufonia');
+      const cEp = combined.charAt(0).toUpperCase() + combined.slice(1);
+      candidate = `${baseType} of ${cEp}`;
+    } catch (e) {
+      candidate = `${baseType} of ${epithet} ${epithet2}`;
+    }
+  }
+
+  usedWeaponNames.add(candidate);
+  return candidate;
+}
+
+const usedFloraNames = new Set();
+
+export function generateUniqueFloraName(baseTitle = "Oak", species = "oak") {
+  const epithet = getRandomVocabWord();
+  let candidate = `${baseTitle} of ${epithet}`;
+
+  let attempts = 0;
+  while (usedFloraNames.has(candidate) && attempts < 30) {
+    attempts++;
+    const extra = getRandomVocabWord();
+    try {
+      const combined = vocabulario.combinar(epithet, extra, 'eufonia');
+      const cEp = combined.charAt(0).toUpperCase() + combined.slice(1);
+      candidate = `${baseTitle} of ${cEp}`;
+    } catch (e) {
+      candidate = `${baseTitle} of ${epithet} ${extra}`;
+    }
+  }
+
+  usedFloraNames.add(candidate);
+  return candidate;
+}
+
+/**
+ * Genitalia (Sex & Procreation with Birth Event Logs)
+ */
+export function createGenitaliaProp(type = "penis", isPregnant = false) {
+  return {
+    type,
+    reproduction: "sexual",
+    condition: 100,
+    maxCondition: 100,
+    pregnantTimer: isPregnant ? 15.0 : 0,
+    isPregnant: !!isPregnant,
+    fatherId: null,
+    matingCooldown: 0,
+    nutrition: 300,
+    foodType: "organ",
+    effect(ent, dt, world, entities) {
+      if (!ent.properties.life) return;
+      const mult = getDamagedEnergyMultiplier(this.condition, this.maxCondition);
+      ent.properties.life.energy = Math.max(0, ent.properties.life.energy - dt * 0.1 * mult);
+
+      this.matingCooldown = Math.max(0, (this.matingCooldown || 0) - dt);
+
+      // Pregnancy gestation and childbirth
+      if (this.isPregnant) {
+        this.pregnantTimer = (this.pregnantTimer || 0) + dt;
+        if (this.pregnantTimer >= 70.0 && entities) {
+          this.isPregnant = false;
+          this.pregnantTimer = 0;
+          this.matingCooldown = 300.0;
+
+          const father = this.fatherId ? getEntityById(this.fatherId) : null;
+          const babySpecies = ent.properties.species || "human";
+          const babyGender = Math.random() < 0.5 ? "female" : "male";
+
+          const nameInfo = generateBabyName(ent, father, babyGender, entities);
+          const babyName = nameInfo.name;
+
+          const baby = createEntity(
+            {
+              name: babyName,
+              species: babySpecies,
+              render: { ...ent.properties.render },
+              life: createLifeProp(Math.round(ent.properties.life.max * 0.85), Math.round(ent.properties.life.max * 0.85), 0.05, 0, father?.id || null, ent.id),
+              brain: createBrainProp(16, { bravery: 0.6, curiosity: 0.9, aggression: 0.1 }, 1.0),
+              stomach: createStomachProp(3, { meat: 1.0, plant: 1.0, fruit: 1.0, organ: 1.0, bone: 0.1 }),
+              bladder: createBladderProp(2500, 2500),
+              kidney: createKidneyProp(0.75),
+              body_regen: createBodyRegenerationProp(1.2, 4, 8),
+              combat: createCombatProp(0.8, 1),
+              locomotion: createLocomotionProp(),
+              torso: { condition: 90, maxCondition: 90, nutrition: 1500, foodType: "meat" }
+            },
+            ent.x + (Math.floor(Math.random() * 3) - 1),
+            ent.y + (Math.floor(Math.random() * 3) - 1)
+          );
+
+          // Register child in parents' lineage
+          if (!ent.properties.life.childrenIds) ent.properties.life.childrenIds = [];
+          ent.properties.life.childrenIds.push(baby.id);
+          if (father?.properties?.life) {
+            if (!father.properties.life.childrenIds) father.properties.life.childrenIds = [];
+            father.properties.life.childrenIds.push(baby.id);
+          }
+
+          // Inherit monogamy property if parents are monogamous or humanoid
+          if (ent.properties.monogamy || father?.properties?.monogamy || babySpecies === "human") {
+            baby.properties.monogamy = createMonogamyProp();
+            applyRandomSexualOrientation(baby);
+            applyRandomPersonalityPerks(baby);
+          }
+
+          // Give newborn gentle starter milk/nutrition
+          baby.properties.stomach.items.push({
+            name: "Mother's Milk",
+            nutrition: 3500,
+            foodType: "organ",
+            totalTurns: 90,
+            remainingTurns: 90
+          });
+
+          // Store inherited lineage surname
+          baby.properties.surname = nameInfo.surname;
+
+          // Sensory & Vital Organs
+          if (ent.properties.terrestrial) baby.properties.terrestrial = createTerrestrialProp();
+          if (ent.properties.aquatic) baby.properties.aquatic = createAquaticProp();
+          if (ent.properties.flying) baby.properties.flying = createFlyingProp();
+          if (ent.properties.mouth) baby.properties.mouth = createMouthProp(20, 20);
+          if (ent.properties.communication) baby.properties.communication = createCommunicationProp(1.8);
+          baby.properties.eye_left = createEyeProp("left", 8);
+          baby.properties.eye_right = createEyeProp("right", 8);
+
+          // Physical Limbs
+          const hasPaws = Object.keys(ent.properties).some(k => k.startsWith("paw"));
+          if (hasPaws) {
+            baby.properties.paw_front_left = createPawProp("front_left", 0.8, 60, 60, 3, 3, 12);
+            baby.properties.paw_front_right = createPawProp("front_right", 0.8, 60, 60, 3, 3, 12);
+            baby.properties.paw_back_left = createPawProp("back_left", 0.8, 60, 60, 3, 3, 12);
+            baby.properties.paw_back_right = createPawProp("back_right", 0.8, 60, 60, 3, 3, 12);
+          } else {
+            baby.properties.arm_left = createArmProp("left", 0.9, 80, 80);
+            baby.properties.arm_right = createArmProp("right", 0.9, 80, 80);
+            baby.properties.leg_left = createLegProp("left", 0.9, 80, 80);
+            baby.properties.leg_right = createLegProp("right", 0.9, 80, 80);
+          }
+
+          if (ent.properties.wings) {
+            baby.properties.wings = createWingsProp(80, 80);
+          }
+
+          baby.properties.genitalia = createGenitaliaProp(babyGender === "female" ? "vagina" : "penis", false);
+
+          // Faction assignment rule:
+          // 1. Faction Inheritance: Baby unconditionally enters the faction of the parents!
+          const motherClan = ent.properties.group || (world?.groups || []).find(g => g.members?.includes(ent.id));
+          const fatherClan = father?.properties?.group || (world?.groups || []).find(g => g.members?.includes(father?.id));
+          
+          let targetClan = motherClan || fatherClan;
+          if (fatherClan && motherClan && fatherClan !== motherClan) {
+            targetClan = nameInfo.isFilho ? fatherClan : motherClan;
+          }
+
+          if (!targetClan && entities) {
+            for (const g of (world?.groups || [])) {
+              if (isTileInClaimedZones(ent.x, ent.y, g.claimedZones)) {
+                targetClan = g;
+                break;
+              }
+            }
+          }
+
+          if (targetClan) {
+            baby.properties.group = targetClan;
+            baby.properties.group_member = createGroupMemberProp();
+            if (!targetClan.members.includes(baby.id)) {
+              targetClan.members.push(baby.id);
+            }
+            if (!ent.properties.group) {
+              ent.properties.group = targetClan;
+              ent.properties.group_member = createGroupMemberProp();
+              if (!targetClan.members.includes(ent.id)) targetClan.members.push(ent.id);
+            }
+          }
+
+          // Immediate family bonds
+          if (ent.properties.brain) {
+            if (!ent.properties.brain.affinities) ent.properties.brain.affinities = {};
+            ent.properties.brain.affinities[baby.id] = 95;
+            ent.properties.brain.mood = Math.min(100, ent.properties.brain.mood + 30);
+          }
+          if (father?.properties?.brain) {
+            if (!father.properties.brain.affinities) father.properties.brain.affinities = {};
+            father.properties.brain.affinities[baby.id] = 95;
+            father.properties.brain.mood = Math.min(100, father.properties.brain.mood + 25);
+          }
+          if (baby.properties.brain) {
+            baby.properties.brain.affinities[ent.id] = 95;
+            if (father) baby.properties.brain.affinities[father.id] = 95;
+            baby.properties.brain.mood = 80;
+            if (targetClan) {
+              for (const mid of targetClan.members) {
+                if (mid !== baby.id) baby.properties.brain.affinities[mid] = 75;
+              }
+            }
+          }
+
+          entities.push(baby);
+
+          recordWorldEvent({
+            opcode: OP_BIRTH,
+            primaryEntityId: ent.id,
+            secondaryEntityId: baby.id,
+            location: { x: baby.x, y: baby.y },
+            description: `${ent.properties.name} gave birth to a healthy newborn: ${baby.properties.name}!`,
+            tick: currentTick,
+            timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+            metadata: {
+              primaryName: ent.properties.name,
+              secondaryName: baby.properties.name,
+              fatherId: father?.id || null,
+              fatherName: father?.properties.name || null
+            }
+          });
+        }
+        return;
+      }
+
+      // Mating & Intimate Sexual Relations
+      if (this.matingCooldown <= 0 && ent.properties.life.energy > ent.properties.life.max * 0.50 && entities && Math.random() < 0.10) {
+        const isMonogamous = !!ent.properties.monogamy;
+        const partnerId = ent.properties.monogamy?.partnerId;
+
+        for (const mate of entities) {
+          if (mate === ent || mate.destroyed || !mate.properties?.life) continue;
+
+          const dist = Math.abs(mate.x - ent.x) + Math.abs(mate.y - ent.y);
+          if (dist > 1) continue;
+
+          const aff = ent.properties.brain?.affinities?.[mate.id] || 0;
+          const mateAff = mate.properties.brain?.affinities?.[ent.id] || 0;
+          const mateCooldown = mate.properties.genitalia?.matingCooldown || 0;
+          if (mateCooldown > 0) continue;
+
+          let canMate = false;
+          let causesPregnancy = false;
+
+          if (isMonogamous) {
+            // Monogamous creatures mate with their bonded partner
+            if (partnerId === mate.id && aff >= 40 && mateAff >= 40) {
+              canMate = true;
+              const isFemale = (this.type === "vagina" || this.type === "female");
+              const isMateMale = (mate.properties.genitalia?.type === "penis" || mate.properties.genitalia?.type === "male");
+              if (isFemale && isMateMale && !this.isPregnant) {
+                causesPregnancy = true;
+              }
+            }
+          } else {
+            // Non-monogamous creatures mate opportunistically (female seeking male of same species)
+            const isFemale = (this.type === "vagina" || this.type === "female");
+            const isMateMale = (mate.properties.genitalia?.type === "penis" || mate.properties.genitalia?.type === "male");
+            if (isFemale && isMateMale && mate.properties.species === ent.properties.species && !this.isPregnant) {
+              const isSameClan = ent.properties.group && mate.properties.group && ent.properties.group === mate.properties.group;
+              if (isSameClan || (aff >= 15 && mateAff >= 15)) {
+                canMate = true;
+                causesPregnancy = true;
+              }
+            }
+          }
+
+          if (canMate) {
+            // Check shelter and clan food security before pregnancy in civilized/clan species
+            if (causesPregnancy && ent.properties.group) {
+              const group = ent.properties.group;
+              const hasCompletedHouse = entities.some(e => !e.destroyed && e.properties?.house?.isCompleted && (e.properties.house.ownerId === ent.id || e.properties.house.partnerId === ent.id || e.properties.house.ownerId === mate.id));
+              const hasWarehouseStock = (group.storage && group.storage.length >= 2);
+              if (!hasCompletedHouse && !hasWarehouseStock && (group.members?.length || 0) >= 2) {
+                causesPregnancy = false; // Postpone pregnancy until the couple has shelter or village food
+              }
+            }
+
+            // 1. Biological Pregnancy
+            if (causesPregnancy) {
+              this.isPregnant = true;
+              this.pregnantTimer = 0;
+              this.fatherId = mate.id;
+            }
+
+            // 2. Cooldowns
+            this.matingCooldown = 300.0;
+            if (mate.properties.genitalia) {
+              mate.properties.genitalia.matingCooldown = 180.0;
+            }
+
+            // 3. Happiness / Mood Boost
+            if (ent.properties.brain) {
+              ent.properties.brain.mood = Math.min(100, (ent.properties.brain.mood || 0) + 40);
+              if (!ent.properties.brain.affinities) ent.properties.brain.affinities = {};
+              ent.properties.brain.affinities[mate.id] = Math.min(100, aff + 10);
+            }
+            if (mate.properties.brain) {
+              mate.properties.brain.mood = Math.min(100, (mate.properties.brain.mood || 0) + 40);
+              if (!mate.properties.brain.affinities) mate.properties.brain.affinities = {};
+              mate.properties.brain.affinities[ent.id] = Math.min(100, mateAff + 10);
+            }
+
+            // 4. Emotes (Love Heart)
+            ent.emote = 12;
+            mate.emote = 12;
+
+            // 5. Cherished Memories
+            ent.properties.brain?.addShortTerm({
+              type: "MATING",
+              desc: `Shared intimate passion and mating joy with ${mate.properties.name}`,
+              location: { x: ent.x, y: ent.y }
+            });
+            mate.properties.brain?.addShortTerm({
+              type: "MATING",
+              desc: `Shared intimate passion and mating joy with ${ent.properties.name}`,
+              location: { x: mate.x, y: mate.y }
+            });
+
+            if (Math.random() < 0.50) {
+              ent.properties.brain?.addLongTerm({
+                type: "CHERISHED_MOMENT",
+                desc: `Cherished a night of deep love and passion with ${mate.properties.name}`
+              });
+              mate.properties.brain?.addLongTerm({
+                type: "CHERISHED_MOMENT",
+                desc: `Cherished a night of deep love and passion with ${ent.properties.name}`
+              });
+            }
+
+            // 6. World Event Log
+            recordWorldEvent({
+              opcode: OP_RELATION,
+              primaryEntityId: ent.id,
+              secondaryEntityId: mate.id,
+              location: { x: ent.x, y: ent.y },
+              description: `${ent.properties.name} and ${mate.properties.name} mated intimately with profound joy and passion!`,
+              tick: currentTick,
+              timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+              metadata: {
+                primaryName: ent.properties.name,
+                secondaryName: mate.properties.name
+              }
+            });
+
+            break;
+          }
+        }
+      }
+    }
+  };
+}
+
+/**
+ * Eye (Detection Range & Vision)
+ */
+export function createEyeProp(side = "left", viewRange = 9) {
+  return {
+    side,
+    viewRange,
+    condition: 100,
+    maxCondition: 100,
+    nutrition: 150,
+    foodType: "organ",
+    effect(ent, dt) {
+      if (ent.properties.life) {
+        const mult = getDamagedEnergyMultiplier(this.condition, this.maxCondition);
+        ent.properties.life.energy = Math.max(0, ent.properties.life.energy - dt * 0.05 * mult);
+      }
+    }
+  };
+}
+
+/**
+ * Mouth (Bite Attack, Talk Radius Boost, Teeth Count & Non-Regenerative Teeth Loss, Nutrition Chewing Boost)
+ */
+export function createMouthProp(teethCount = 28, maxTeeth = 28) {
+  return {
+    teethCount,
+    maxTeeth,
+    condition: 100,
+    maxCondition: 100,
+    nutrition: 500,
+    foodType: "organ",
+    talkRadius: 8,
+    biteDamage: 32, // scales with (teethCount / maxTeeth)
+
+    loseTooth(ent, world, entities) {
+      if (this.teethCount <= 0) return null;
+      this.teethCount--;
+      const tooth = createToothItem(
+        ent.x + (Math.floor(Math.random() * 3) - 1),
+        ent.y + (Math.floor(Math.random() * 3) - 1),
+        ent.properties.name
+      );
+      if (entities) entities.push(tooth);
+      return tooth;
+    },
+
+    effect(ent, dt) {
+      if (ent.properties.life) {
+        const mult = getDamagedEnergyMultiplier(this.condition, this.maxCondition);
+        ent.properties.life.energy = Math.max(0, ent.properties.life.energy - dt * 0.15 * mult);
+      }
+    }
+  };
+}
+
+/**
+ * Temporary Bruise (Contusão / Machucado temporário)
+ */
+export function createBruiseProp(duration = 30.0, severity = 1) {
+  return {
+    duration,
+    remaining: duration,
+    severity,
+    effect(ent, dt) {
+      this.remaining -= dt;
+      if (this.remaining <= 0) {
+        delete ent.properties.bruise;
+      }
+    }
+  };
+}
+
+/**
+ * Temporary Concussion (Concussão cerebral temporária que debuffa cognição e humor)
+ */
+export function createConcussionProp(duration = 45.0) {
+  return {
+    duration,
+    remaining: duration,
+    effect(ent, dt) {
+      this.remaining -= dt;
+      if (this.remaining <= 0) {
+        delete ent.properties.concussion;
+      }
+    }
+  };
+}
+
+/**
+ * Permanent Scar (Cicatriz permanente de batalha duradoura)
+ */
+export function createScarProp(location = "torso", name = "Blade Scar") {
+  return {
+    location,
+    name,
+    effect() {}
+  };
+}
+
+import { ASSET_DATA } from "./assets_data.js";
+
+/**
+ * Generates two contrasting RGBA hex colors for group identity
+ */
+export function generateContrastingColors() {
+  const brightHues = [
+    { fg: 0xfff0c030, bg: 0xff1e1e28 }, // Gold on Dark Obsidian
+    { fg: 0xff50dcfa, bg: 0xff14283c }, // Cyan on Dark Navy
+    { fg: 0xfffa5078, bg: 0xff28141e }, // Crimson on Dark Wine
+    { fg: 0xff64dc64, bg: 0xff142814 }, // Emerald on Dark Pine
+    { fg: 0xfff08030, bg: 0xff281e14 }, // Amber Orange on Dark Bronze
+    { fg: 0xffd28cfa, bg: 0xff281432 }, // Violet Purple on Deep Void
+    { fg: 0xffffffff, bg: 0xff202028 }, // Pure White on Slate
+    { fg: 0xfff0f060, bg: 0xff1e2846 }, // Bright Yellow on Royal Navy
+    { fg: 0xff40f0c0, bg: 0xff1e3228 }, // Seafoam Turquoise on Deep Forest
+    { fg: 0xffff96a0, bg: 0xff3c1420 }, // Rose Pink on Dark Maroon
+    { fg: 0xff82b4ff, bg: 0xff142040 }  // Sky Blue on Midnight Blue
+  ];
+  return brightHues[Math.floor(Math.random() * brightHues.length)];
+}
+
+/**
+ * Picks a random flag tile skin from all available assets
+ */
+export function getRandomFlagSkin() {
+  if (ASSET_DATA && ASSET_DATA.length > 0) {
+    const chosen = ASSET_DATA[Math.floor(Math.random() * ASSET_DATA.length)];
+    return chosen.filename;
+  }
+  return "Feature_Flower.png";
+}
+
+/**
+ * Generates group and faction names with optional prefixes ("Clã dos", "Irmandade da", etc.)
+ * and authentic 1 or 2 real words directly from the Portuguese vocabulario database (no eufonia mangling).
+ */
+export function gerarNomeGrupo(founderName = null) {
+  const PREFIXOS = [
+    "Clã dos", "Clã das", "Clã do", "Clã da", "Clã de",
+    "Irmandade dos", "Irmandade das", "Irmandade do", "Irmandade da", "Irmandade de",
+    "Guilda dos", "Guilda das", "Guilda do", "Guilda da", "Guilda de",
+    "Tribo dos", "Tribo das", "Tribo do", "Tribo da", "Tribo de",
+    "Ordem dos", "Ordem das", "Ordem do", "Ordem da", "Ordem de",
+    "Aliança dos", "Aliança das", "Aliança do", "Aliança da", "Aliança de",
+    "Povo dos", "Povo das", "Povo do", "Povo da", "Povo de",
+    "Vanguarda da", "Vanguarda do", "Vanguarda dos", "Vanguarda das",
+    "Legião da", "Legião do", "Legião dos", "Legião das",
+    "Bastião da", "Bastião do", "Bastião dos", "Bastião das",
+    "Sociedade da", "Sociedade do", "Sociedade dos", "Sociedade das"
+  ];
+
+  const w1 = getRandomVocabWord();
+  const w2 = getRandomVocabWord();
+
+  const usePrefix = Math.random() < 0.70;
+  const numWords = Math.random() < 0.50 ? 2 : 1;
+  const baseWords = numWords === 2 ? `${w1} ${w2}` : w1;
+
+  if (founderName && Math.random() < 0.25) {
+    const p = ["Clã de", "Irmandade de", "Guilda de", "Povo de", "Ordem de", "Tribo de"][Math.floor(Math.random() * 6)];
+    return `${p} ${founderName}`;
+  }
+
+  if (usePrefix) {
+    const prefix = PREFIXOS[Math.floor(Math.random() * PREFIXOS.length)];
+    return `${prefix} ${baseWords}`;
+  }
+
+  return baseWords;
+}
+
+/**
+ * Group / Faction System (Same JS Object shared by reference between all group members)
+ */
+let nextGroupId = 1;
+
+export function createGroup(name, founder, baseZone = null, claimedZones = null) {
+  let founderId = typeof founder === "object" && founder !== null ? founder.id : founder;
+  let zx = 32;
+  let zy = 32;
+
+  const palette = generateContrastingColors();
+  let groupColor = palette.fg;
+  let groupBackColor = palette.bg;
+  const flagSkin = getRandomFlagSkin();
+
+  if (typeof founder === "object" && founder !== null) {
+    if (founder.x !== undefined) zx = Math.floor(founder.x / currentZoneSize);
+    if (founder.y !== undefined) zy = Math.floor(founder.y / currentZoneSize);
+  } else if (baseZone && Array.isArray(baseZone)) {
+    zx = baseZone[0] || 32;
+    zy = baseZone[1] || 32;
+  }
+
+  const sz = currentZoneSize;
+  const maxZX = Math.max(1, Math.floor((activeWorld?.width || 512) / sz));
+  const maxZY = Math.max(1, Math.floor((activeWorld?.height || 512) / sz));
+
+  zx = Math.max(0, Math.min(maxZX - 1, zx));
+  // Group begins with a single core territory zone (expands strictly on-demand)
+  const defaultZones = [`${zx}_${zy}`];
+
+  const group = {
+    id: nextGroupId++,
+    name: name || gerarNomeGrupo(),
+    leaderId: founderId !== undefined && founderId !== null ? founderId : null,
+    members: founderId !== undefined && founderId !== null ? [founderId] : [],
+    claimedZones: claimedZones || defaultZones,
+    rooms: [
+      { id: 1, type: "residential", zx, zy, name: "Quartos do Líder", assignedMembers: founderId !== undefined && founderId !== null ? [founderId] : [] },
+      { id: 2, type: "storage", zx, zy, name: "Depósito de Recursos", assignedMembers: [] },
+      { id: 3, type: "dining", zx, zy, name: "Refeitório do Clã", assignedMembers: [] },
+      { id: 4, type: "meeting", zx, zy, name: "Sala de Reunião", assignedMembers: [] }
+    ],
+    membersPerZone: Math.floor(Math.random() * 9) + 1, // 1 to 9 members required per zone expansion
+    campfire: null, // { x, y }
+    storage: [],
+    createdTick: currentTick,
+    color: groupColor,
+    backcolor: groupBackColor,
+    flagSkin: flagSkin,
+    _plannedRoads: null,
+    _plaza: null,
+    _housePlots: {}
+  };
+
+  // Pre-initialize road network (3 initial dirt roads interconnected by snap points) and central plaza (stockpile, well, campfire)
+  initClanRoadNetwork(group);
+  initClanPlaza(group);
+
+  return group;
+}
+
+/**
+ * Initializes distinct road network archetypes for clans, avoiding water and expanding until land is found.
+ * Archetypes:
+ * 0: Grid (Roman Castrum / Urban Blocks)
+ * 1: Radial (Organic Spoke & Winding Lanes)
+ * 2: Boulevard (Grand Avenue & Perpendicular Alleys)
+ * 3: Plaza Ring (Concentric Square Loop & Garden Spokes)
+ */
+export function initClanRoadNetwork(group) {
+  if (!group) return [];
+  if (group._plannedRoads && group._plannedRoads.length > 0) {
+    return group._plannedRoads;
+  }
+
+  const sz = currentZoneSize || 8;
+  const planned = [];
+  const roadMap = new Map();
+
+  function setTile(x, y, isSnap) {
+    const k = `${x}_${y}`;
+    if (!roadMap.has(k)) {
+      const entry = { x, y, type: "road", isSnapPoint: !!isSnap, groupId: group.id };
+      roadMap.set(k, entry);
+      planned.push(entry);
+    } else {
+      if (isSnap) {
+        const entry = roadMap.get(k);
+        entry.isSnapPoint = true;
+      }
+    }
+  }
+
+  function maybeClaimZone(x, y) {
+    const zx = Math.floor(x / sz);
+    const zy = Math.floor(y / sz);
+    const zk = `${zx}_${zy}`;
+    if (!group.claimedZones.includes(zk) && isLandTile(x, y)) {
+      group.claimedZones.push(zk);
+    }
+  }
+
+  // 1. Find a valid land tile in current claimed zones or expand outward until land is found
+  function findLandInZones(zones) {
+    for (const zk of zones) {
+      const zp = zk.includes("_") ? zk.split("_") : zk.split(",");
+      const zx = parseInt(zp[0], 10) || 32;
+      const zy = parseInt(zp[1], 10) || 32;
+      const cx = zx * sz + Math.floor(sz / 2);
+      const cy = zy * sz + Math.floor(sz / 2);
+      for (let r = 0; r < sz; r++) {
+        for (let dy = -r; dy <= r; dy++) {
+          for (let dx = -r; dx <= r; dx++) {
+            if (Math.abs(dx) !== r && Math.abs(dy) !== r) continue;
+            const tx = cx + dx;
+            const ty = cy + dy;
+            if (tx >= zx * sz && tx < (zx + 1) * sz && ty >= zy * sz && ty < (zy + 1) * sz) {
+              if (isLandTile(tx, ty)) {
+                return { x: tx, y: ty, zx, zy, zk };
+              }
+            }
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  let landStart = findLandInZones(group.claimedZones || ["32_32"]);
+
+  // If no land in current claimed zones (e.g. started in ocean/lake): expand outward until finding land!
+  if (!landStart) {
+    const firstZone = group.claimedZones?.[0] || "32_32";
+    const zp = firstZone.includes("_") ? firstZone.split("_") : firstZone.split(",");
+    const startZx = parseInt(zp[0], 10) || 32;
+    const startZy = parseInt(zp[1], 10) || 32;
+
+    for (let r = 1; r <= 24; r++) {
+      for (let dzy = -r; dzy <= r; dzy++) {
+        for (let dzx = -r; dzx <= r; dzx++) {
+          if (Math.abs(dzx) !== r && Math.abs(dzy) !== r) continue;
+          const candidateZx = startZx + dzx;
+          const candidateZy = startZy + dzy;
+          const candidateZk = `${candidateZx}_${candidateZy}`;
+          const found = findLandInZones([candidateZk]);
+          if (found) {
+            if (!group.claimedZones.includes(candidateZk)) {
+              group.claimedZones.push(candidateZk);
+            }
+            landStart = found;
+            break;
+          }
+        }
+        if (landStart) break;
+      }
+      if (landStart) break;
+    }
+  }
+
+  const baseX = landStart ? landStart.x : 32 * sz + 4;
+  const baseY = landStart ? landStart.y : 32 * sz + 4;
+
+  // Initial Snap Point S0 at village center on dry land
+  setTile(baseX, baseY, true);
+
+  const cardDirs = [
+    { dx: 1, dy: 0 },
+    { dx: -1, dy: 0 },
+    { dx: 0, dy: 1 },
+    { dx: 0, dy: -1 }
+  ];
+
+  // Distinct Urban Archetype Design
+  const archetype = Math.abs((group.id || 0) + (group.name ? group.name.charCodeAt(0) : 0)) % 4;
+
+  if (archetype === 0) {
+    // ARCHETYPE 0: Grid Castrum (Cross avenues & parallel residential streets)
+    const axes = [
+      { dx: 1, dy: 0, len: 10 },
+      { dx: -1, dy: 0, len: 10 },
+      { dx: 0, dy: 1, len: 10 },
+      { dx: 0, dy: -1, len: 10 }
+    ];
+    for (const ax of axes) {
+      let cx = baseX;
+      let cy = baseY;
+      for (let s = 1; s <= ax.len; s++) {
+        const nx = baseX + ax.dx * s;
+        const ny = baseY + ax.dy * s;
+        if (!isLandTile(nx, ny)) {
+          setTile(cx, cy, true);
+          break;
+        }
+        cx = nx;
+        cy = ny;
+        maybeClaimZone(cx, cy);
+        const isSnap = (s === ax.len || s === 5);
+        setTile(cx, cy, isSnap);
+      }
+    }
+  } else if (archetype === 1) {
+    // ARCHETYPE 1: Radial Organic (Branching curves & diagonal-oriented streets)
+    const startDirs = [...cardDirs].sort(() => Math.random() - 0.5);
+    for (let i = 0; i < 3; i++) {
+      const dir = startDirs[i];
+      const len = Math.floor(Math.random() * 5) + 8;
+      let cx = baseX;
+      let cy = baseY;
+      for (let s = 1; s <= len; s++) {
+        const nx = baseX + dir.dx * s;
+        const ny = baseY + dir.dy * s;
+        if (!isLandTile(nx, ny)) {
+          setTile(cx, cy, true);
+          break;
+        }
+        cx = nx;
+        cy = ny;
+        maybeClaimZone(cx, cy);
+        const isSnap = (s === len || s === Math.floor(len / 2));
+        setTile(cx, cy, isSnap);
+      }
+    }
+  } else if (archetype === 2) {
+    // ARCHETYPE 2: Boulevard (Long grand spine + orthogonal side street alleys)
+    const spineDir = cardDirs[Math.floor(Math.random() * cardDirs.length)];
+    const perpDirs = cardDirs.filter(d => (d.dx !== spineDir.dx && d.dx !== -spineDir.dx) || (d.dy !== spineDir.dy && d.dy !== -spineDir.dy));
+
+    let cx = baseX;
+    let cy = baseY;
+    for (let s = 1; s <= 14; s++) {
+      const nx = baseX + spineDir.dx * s;
+      const ny = baseY + spineDir.dy * s;
+      if (!isLandTile(nx, ny)) {
+        setTile(cx, cy, true);
+        break;
+      }
+      cx = nx;
+      cy = ny;
+      maybeClaimZone(cx, cy);
+      const isSnap = (s % 4 === 0);
+      setTile(cx, cy, isSnap);
+
+      // Branch short side street alley from snap
+      if (isSnap && perpDirs.length > 0) {
+        const pDir = perpDirs[(s / 4) % perpDirs.length];
+        let px = cx;
+        let py = cy;
+        for (let ps = 1; ps <= 6; ps++) {
+          const pnx = cx + pDir.dx * ps;
+          const pny = cy + pDir.dy * ps;
+          if (!isLandTile(pnx, pny)) {
+            setTile(px, py, true);
+            break;
+          }
+          px = pnx;
+          py = pny;
+          maybeClaimZone(px, py);
+          setTile(px, py, ps === 6);
+        }
+      }
+    }
+  } else {
+    // ARCHETYPE 3: Plaza Ring (Ring street around the central plaza with radial garden spokes)
+    const ringRadius = 4;
+    for (let ox = -ringRadius; ox <= ringRadius; ox++) {
+      for (let oy = -ringRadius; oy <= ringRadius; oy++) {
+        if (Math.max(Math.abs(ox), Math.abs(oy)) === ringRadius) {
+          const rx = baseX + ox;
+          const ry = baseY + oy;
+          if (isLandTile(rx, ry)) {
+            maybeClaimZone(rx, ry);
+            const isCorner = Math.abs(ox) === ringRadius && Math.abs(oy) === ringRadius;
+            setTile(rx, ry, isCorner);
+          }
+        }
+      }
+    }
+    // Cardinal spoke connector from center to ring
+    for (const dir of cardDirs) {
+      for (let s = 1; s <= ringRadius; s++) {
+        const sx = baseX + dir.dx * s;
+        const sy = baseY + dir.dy * s;
+        if (isLandTile(sx, sy)) {
+          setTile(sx, sy, s === ringRadius);
+        }
+      }
+    }
+  }
+
+  group._plannedRoads = planned;
+  return planned;
+}
+
+/**
+ * Expands the clan road network by digging more dirt roads.
+ * If existing snap points cannot expand further (e.g. hit water or boundaries), spawns a new disconnected street on nearby land.
+ */
+export function expandClanRoadNetwork(group, count = 3) {
+  if (!group) return [];
+  if (!group._plannedRoads || group._plannedRoads.length === 0) {
+    return initClanRoadNetwork(group);
+  }
+
+  const sz = currentZoneSize || 8;
+  const planned = group._plannedRoads;
+  const roadMap = new Map();
+  for (const r of planned) {
+    roadMap.set(`${r.x}_${r.y}`, r);
+  }
+
+  function setTile(x, y, isSnap) {
+    const k = `${x}_${y}`;
+    if (!roadMap.has(k)) {
+      const entry = { x, y, type: "road", isSnapPoint: !!isSnap, groupId: group.id };
+      roadMap.set(k, entry);
+      planned.push(entry);
+    } else {
+      if (isSnap) {
+        const entry = roadMap.get(k);
+        entry.isSnapPoint = true;
+      }
+    }
+  }
+
+  function maybeClaimZone(x, y) {
+    const zx = Math.floor(x / sz);
+    const zy = Math.floor(y / sz);
+    const zk = `${zx}_${zy}`;
+    if (!group.claimedZones.includes(zk) && isLandTile(x, y)) {
+      group.claimedZones.push(zk);
+    }
+  }
+
+  const cardDirs = [
+    { dx: 1, dy: 0 },
+    { dx: -1, dy: 0 },
+    { dx: 0, dy: 1 },
+    { dx: 0, dy: -1 }
+  ];
+
+  let successfulExpansions = 0;
+
+  for (let i = 0; i < count; i++) {
+    const snapPoints = planned.filter(r => r.isSnapPoint);
+    let expanded = false;
+
+    if (snapPoints.length > 0) {
+      const shuffledSnaps = [...snapPoints].sort(() => Math.random() - 0.5);
+      for (const startSnap of shuffledSnaps) {
+        const availableDirs = cardDirs.filter(d => isLandTile(startSnap.x + d.dx, startSnap.y + d.dy) && !roadMap.has(`${startSnap.x + d.dx}_${startSnap.y + d.dy}`));
+        if (availableDirs.length === 0) continue;
+
+        const dir = availableDirs[Math.floor(Math.random() * availableDirs.length)];
+        const len = Math.floor(Math.random() * 5) + 8; // 8 to 12 tiles
+
+        let cx = startSnap.x;
+        let cy = startSnap.y;
+        for (let s = 1; s <= len; s++) {
+          const nx = startSnap.x + dir.dx * s;
+          const ny = startSnap.y + dir.dy * s;
+          if (!isLandTile(nx, ny)) {
+            setTile(cx, cy, true);
+            break;
+          }
+
+          // Ensure road NEVER intersects with any existing building
+          let hasOccupyingBuilding = false;
+          for (const e of entityRegistry.values()) {
+            if (!e.destroyed && e.x === nx && e.y === ny && (e.properties?.house || e.properties?.warehouse || e.properties?.well || e.properties?.campfire || e.properties?.door || (e.properties?.structure && !e.properties?.road))) {
+              hasOccupyingBuilding = true;
+              break;
+            }
+          }
+          if (hasOccupyingBuilding) {
+            setTile(cx, cy, true);
+            break;
+          }
+
+          cx = nx;
+          cy = ny;
+          maybeClaimZone(cx, cy);
+          const isSnap = (s === len || s === Math.floor(len / 2));
+          setTile(cx, cy, isSnap);
+        }
+        expanded = true;
+        successfulExpansions++;
+        break;
+      }
+    }
+
+    // Disconnected / Detached Secondary Road Feature:
+    // If existing roads cannot expand further (blocked by water/buildings/edges), start a new detached street in unroaded land!
+    if (!expanded) {
+      for (const zk of group.claimedZones) {
+        const zp = zk.includes("_") ? zk.split("_") : zk.split(",");
+        const zx = parseInt(zp[0], 10) || 32;
+        const zy = parseInt(zp[1], 10) || 32;
+        const zoneHasRoad = planned.some(r => Math.floor(r.x / sz) === zx && Math.floor(r.y / sz) === zy);
+        if (!zoneHasRoad) {
+          // Found a land zone with no roads: start a detached neighborhood street!
+          const cx = zx * sz + Math.floor(sz / 2);
+          const cy = zy * sz + Math.floor(sz / 2);
+          if (isLandTile(cx, cy)) {
+            setTile(cx, cy, true);
+            const dir = cardDirs[Math.floor(Math.random() * cardDirs.length)];
+            let sx = cx;
+            let sy = cy;
+            for (let s = 1; s <= 8; s++) {
+              const nx = cx + dir.dx * s;
+              const ny = cy + dir.dy * s;
+              if (!isLandTile(nx, ny)) {
+                setTile(sx, sy, true);
+                break;
+              }
+              sx = nx;
+              sy = ny;
+              setTile(sx, sy, s === 8 || s === 4);
+            }
+            successfulExpansions++;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  return planned;
+}
+
+/**
+ * Defines the central village square (Praça) consisting of:
+ * 1. Estoque (Warehouse / Stockpile)
+ * 2. Poço (Water Well)
+ * 3. Fogueira (Campfire)
+ * Constraint: NONE of these 3 structures can be built on a road or within the 4 adjacent tiles of any snap point!
+ * Spacing: Each structure is comfortably spaced out with at least 3 tiles distance between each other.
+ */
+export function initClanPlaza(group) {
+  if (!group) return null;
+  if (group._plaza && group._plaza.warehouse && group._plaza.campfire && group._plaza.well) {
+    return group._plaza;
+  }
+
+  // Ensure road network is initialized first
+  initClanRoadNetwork(group);
+
+  const sz = currentZoneSize || 8;
+  const firstZone = group.claimedZones?.[0] || "32_32";
+  const zp = firstZone.includes("_") ? firstZone.split("_") : firstZone.split(",");
+  const baseZx = parseInt(zp[0], 10) || 32;
+  const baseZy = parseInt(zp[1], 10) || 32;
+  const baseX = baseZx * sz + Math.floor(sz / 2);
+  const baseY = baseZy * sz + Math.floor(sz / 2);
+
+  const plannedRoadSet = new Set((group._plannedRoads || []).map(r => `${r.x}_${r.y}`));
+
+  // Check if any praça entities already exist in the world
+  let existingWh = null, existingCf = null, existingWell = null;
+  for (const e of entityRegistry.values()) {
+    if (!e.destroyed && isTileInClaimedZones(e.x, e.y, group.claimedZones)) {
+      if (e.properties?.warehouse && !existingWh) existingWh = { x: e.x, y: e.y };
+      if (e.properties?.campfire && !existingCf) existingCf = { x: e.x, y: e.y };
+      if (e.properties?.well && !existingWell) existingWell = { x: e.x, y: e.y };
+    }
+  }
+
+  const validTiles = [];
+  for (let r = 2; r <= 16; r++) {
+    for (let dy = -r; dy <= r; dy++) {
+      for (let dx = -r; dx <= r; dx++) {
+        if (Math.abs(dx) !== r && Math.abs(dy) !== r) continue;
+        const tx = baseX + dx;
+        const ty = baseY + dy;
+        const tk = `${tx}_${ty}`;
+        if (!isLandTile(tx, ty)) continue;
+        if (!isTileInClaimedZones(tx, ty, group.claimedZones)) continue;
+        if (plannedRoadSet.has(tk) || isRoadTile(tx, ty)) continue;
+        if (isAdjacentToSnapPoint(tx, ty, group)) continue; // NO building adjacent to snap point!
+        validTiles.push({ x: tx, y: ty });
+      }
+    }
+    if (validTiles.length >= 8) break;
+  }
+
+  if (validTiles.length < 3) {
+    for (let ox = 1; ox < sz - 1; ox++) {
+      for (let oy = 1; oy < sz - 1; oy++) {
+        const tx = baseZx * sz + ox;
+        const ty = baseZy * sz + oy;
+        const tk = `${tx}_${ty}`;
+        if (isLandTile(tx, ty) && !plannedRoadSet.has(tk) && !isRoadTile(tx, ty) && !isAdjacentToSnapPoint(tx, ty, group)) {
+          if (!validTiles.some(t => t.x === tx && t.y === ty)) {
+            validTiles.push({ x: tx, y: ty });
+          }
+        }
+      }
+    }
+  }
+
+  // Select 3 spacious plaza locations with at least 3 tiles distance between each other
+  const plazaPicks = [];
+  if (existingWh) plazaPicks.push(existingWh);
+  if (existingCf) plazaPicks.push(existingCf);
+  if (existingWell) plazaPicks.push(existingWell);
+
+  for (const t of validTiles) {
+    if (plazaPicks.every(p => Math.max(Math.abs(t.x - p.x), Math.abs(t.y - p.y)) >= 3)) {
+      plazaPicks.push(t);
+      if (plazaPicks.length === 3) break;
+    }
+  }
+
+  const whPos = existingWh || plazaPicks[0] || validTiles[0] || { x: baseX + 2, y: baseY + 2 };
+  const cfPos = existingCf || plazaPicks[1] || validTiles[1] || { x: baseX - 2, y: baseY + 2 };
+  const wellPos = existingWell || plazaPicks[2] || validTiles[2] || { x: baseX + 2, y: baseY - 2 };
+
+  group._plaza = {
+    warehouse: whPos,
+    campfire: cfPos,
+    well: wellPos
+  };
+  return group._plaza;
+}
+
+/**
+ * Checks if the entire central village square (warehouse, campfire, and well) is completed.
+ */
+export function isPraçaCompleted(group) {
+  if (!group || !group.claimedZones) return false;
+  const plaza = group._plaza || initClanPlaza(group);
+  if (!plaza) return false;
+
+  let whDone = false;
+  let cfDone = false;
+  let wellDone = false;
+
+  for (const e of entityRegistry.values()) {
+    if (!e.destroyed && isTileInClaimedZones(e.x, e.y, group.claimedZones)) {
+      if (e.properties?.warehouse && e.properties.warehouse.isCompleted) whDone = true;
+      if (e.properties?.campfire && e.isConstructed !== false) cfDone = true;
+      if (e.properties?.well && e.properties.well.isCompleted) wellDone = true;
+    }
+  }
+
+  return whDone && cfDone && wellDone;
+}
+
+/**
+ * Returns blueprint grid positions and types for clan buildings (Memoized).
+ * Enforces:
+ * 1. Praça First (Warehouse, Campfire, Well).
+ * 2. Only after Praça is built: plan houses along normal road borders (NOT adjacent to snap points).
+ * 3. Expands roads by 3 whenever road occupancy reaches >= 50%.
+ */
+export function getClanBlueprintTiles(group) {
+  if (!group || !group.claimedZones) return [];
+
+  // Fast Memoization Check (60 ticks cache)
+  const versionKey = `${group.claimedZones.join(",")}_${(group.members || []).length}`;
+  if (group._cachedBlueprint && group._cachedBlueprintKey === versionKey && (currentTick - (group._cachedBlueprintTick || 0) < 60)) {
+    return group._cachedBlueprint;
+  }
+
+  const tiles = [];
+  const sz = currentZoneSize;
+  const members = group.members || [];
+  const occupiedTiles = new Set();
+
+  initClanRoadNetwork(group);
+  const plaza = initClanPlaza(group);
+
+  // 1. Central Praça Blueprints (Warehouse, Campfire, Well)
+  let warehouseEnt = null;
+  let campfireEnt = null;
+  let wellEnt = null;
+
+  for (const e of entityRegistry.values()) {
+    if (!e.destroyed && isTileInClaimedZones(e.x, e.y, group.claimedZones)) {
+      if (e.properties?.warehouse && !warehouseEnt) warehouseEnt = e;
+      if (e.properties?.campfire && !campfireEnt) campfireEnt = e;
+      if (e.properties?.well && !wellEnt) wellEnt = e;
+    }
+  }
+
+  // Praça Warehouse
+  const whX = warehouseEnt ? warehouseEnt.x : plaza.warehouse.x;
+  const whY = warehouseEnt ? warehouseEnt.y : plaza.warehouse.y;
+  tiles.push({ x: whX, y: whY, type: "warehouse" });
+  occupiedTiles.add(`${whX}_${whY}`);
+
+  // Praça Campfire
+  const cfX = campfireEnt ? campfireEnt.x : plaza.campfire.x;
+  const cfY = campfireEnt ? campfireEnt.y : plaza.campfire.y;
+  tiles.push({ x: cfX, y: cfY, type: "campfire" });
+  occupiedTiles.add(`${cfX}_${cfY}`);
+
+  // Praça Well
+  const wellX = wellEnt ? wellEnt.x : plaza.well.x;
+  const wellY = wellEnt ? wellEnt.y : plaza.well.y;
+  tiles.push({ x: wellX, y: wellY, type: "well" });
+  occupiedTiles.add(`${wellX}_${wellY}`);
+
+  // 2. Track existing houses in territory
+  for (const ent of entityRegistry.values()) {
+    if (!ent.destroyed && ent.properties.house && isTileInClaimedZones(ent.x, ent.y, group.claimedZones)) {
+      tiles.push({ x: ent.x, y: ent.y, type: "house", ownerId: ent.properties.house.ownerId });
+      occupiedTiles.add(`${ent.x}_${ent.y}`);
+    }
+  }
+
+  // 4. Find all candidate house plots along road edges (adjacent to normal roads and NOT adjacent to snap points)
+  const plannedRoadSet = new Set((group._plannedRoads || []).map(r => `${r.x}_${r.y}`));
+  const candidatePlots = [];
+
+  for (const zk of group.claimedZones) {
+    const zp = zk.includes("_") ? zk.split("_") : zk.split(",");
+    const zx = parseInt(zp[0], 10);
+    const zy = parseInt(zp[1], 10);
+
+    for (let ox = 0; ox < sz; ox++) {
+      for (let oy = 0; oy < sz; oy++) {
+        const px = zx * sz + ox;
+        const py = zy * sz + oy;
+        const tk = `${px}_${py}`;
+
+        if (!isLandTile(px, py)) continue;
+        if (plannedRoadSet.has(tk) || isRoadTile(px, py)) continue;
+        if (occupiedTiles.has(tk)) continue;
+
+        // Rule: Must NOT be adjacent to any snap point!
+        if (isAdjacentToSnapPoint(px, py, group)) continue;
+        // Rule: Must be within 3 tiles of a normal road (allows organic setback layouts)
+        if (!isNearNormalRoad(px, py, group, 3)) continue;
+
+        candidatePlots.push({ x: px, y: py });
+      }
+    }
+  }
+
+  // Sort candidate plots deterministically by distance from central plaza warehouse
+  candidatePlots.sort((a, b) => {
+    const da = Math.abs(a.x - whX) + Math.abs(a.y - whY);
+    const db = Math.abs(b.x - whX) + Math.abs(b.y - whY);
+    return da - db;
+  });
+
+  // 5. Assign permanent house plots to members (Enforcing at least 3 tiles distance between each house)
+  if (!group._housePlots) group._housePlots = {};
+  const memberSet = new Set(members);
+
+  function isFarEnoughFromBuildings(x, y, currentTiles, minDist = 3) {
+    for (const t of currentTiles) {
+      if (t.type === "house" || t.type === "warehouse" || t.type === "campfire" || t.type === "well") {
+        const chebDist = Math.max(Math.abs(x - t.x), Math.abs(y - t.y));
+        if (chebDist < minDist) return false;
+      }
+    }
+    return true;
+  }
+
+  for (let mIdx = 0; mIdx < members.length; mIdx++) {
+    const ownerId = members[mIdx];
+    const hasHouse = tiles.some(t => t.type === "house" && t.ownerId === ownerId);
+    if (!hasHouse) {
+      const vacantTile = tiles.find(t => t.type === "house" && (!t.ownerId || !memberSet.has(t.ownerId)));
+      if (vacantTile) {
+        vacantTile.ownerId = ownerId;
+        continue;
+      }
+
+      // Check persistent assigned plot (must satisfy at least 3 tiles distance rule)
+      if (group._housePlots[ownerId]) {
+        const p = group._housePlots[ownerId];
+        if (isLandTile(p.x, p.y) && !plannedRoadSet.has(`${p.x}_${p.y}`) && !isRoadTile(p.x, p.y) && !isAdjacentToSnapPoint(p.x, p.y, group) && isNearNormalRoad(p.x, p.y, group, 3) && isFarEnoughFromBuildings(p.x, p.y, tiles, 3)) {
+          tiles.push({ x: p.x, y: p.y, type: "house", ownerId });
+          occupiedTiles.add(`${p.x}_${p.y}`);
+          continue;
+        } else {
+          delete group._housePlots[ownerId];
+        }
+      }
+
+      // Pick from available candidate plots respecting >= 3 tiles distance from any other house/building
+      const available = candidatePlots.filter(c => !occupiedTiles.has(`${c.x}_${c.y}`) && isFarEnoughFromBuildings(c.x, c.y, tiles, 3));
+
+      if (available.length > 0) {
+        const chosen = available[0];
+        group._housePlots[ownerId] = { x: chosen.x, y: chosen.y };
+        tiles.push({ x: chosen.x, y: chosen.y, type: "house", ownerId });
+        occupiedTiles.add(`${chosen.x}_${chosen.y}`);
+      }
+    }
+  }
+
+  // 6. Perimeter Walls & Gates for luxury kingdoms (>= 16 zones & all houses completed), respecting !isAdjacentToSnapPoint
+  const livingMemberIds = members.filter(id => {
+    const m = entityRegistry.get(id);
+    return m && !m.destroyed;
+  });
+  const housedMembers = new Set();
+  for (const ent of entityRegistry.values()) {
+    if (!ent.destroyed && ent.properties.house?.isCompleted && isTileInClaimedZones(ent.x, ent.y, group.claimedZones)) {
+      if (ent.properties.house.ownerId) housedMembers.add(ent.properties.house.ownerId);
+      if (ent.properties.house.partnerId) housedMembers.add(ent.properties.house.partnerId);
+    }
+  }
+  const allMembersHoused = livingMemberIds.length > 0 && livingMemberIds.every(id => housedMembers.has(id));
+  const isLuxuryKingdom = group.claimedZones && group.claimedZones.length >= 16;
+
+  if (allMembersHoused && isLuxuryKingdom) {
+    for (const zk of group.claimedZones) {
+      const zp = zk.includes("_") ? zk.split("_") : zk.split(",");
+      const zx = parseInt(zp[0], 10);
+      const zy = parseInt(zp[1], 10);
+
+      for (let ox = 0; ox < sz; ox++) {
+        for (let oy = 0; oy < sz; oy++) {
+          const px = zx * sz + ox;
+          const py = zy * sz + oy;
+          const isPerim = isPerimeterEdge(zx, zy, ox, oy, group.claimedZones);
+
+          if (isPerim && isLandTile(px, py) && !isRoadTile(px, py) && !plannedRoadSet.has(`${px}_${py}`) && !isAdjacentToSnapPoint(px, py, group)) {
+            const isGateway = (oy === 0 && (ox === 3 || ox === 4)) ||
+                              (oy === sz - 1 && (ox === 3 || ox === 4)) ||
+                              (ox === 0 && (oy === 3 || oy === 4)) ||
+                              (ox === sz - 1 && (oy === 3 || oy === 4));
+            if (isGateway) {
+              tiles.push({ x: px, y: py, type: "gate" });
+            } else {
+              tiles.push({ x: px, y: py, type: "wall" });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  group._cachedBlueprint = tiles;
+  group._cachedBlueprintKey = versionKey;
+  group._cachedBlueprintTick = currentTick;
+  return tiles;
+}
+
+/**
+ * Checks diplomatic eligibility for building an inter-village highway between Group A and Group B.
+ */
+export function canBuildInterVillageRoad(groupA, groupB) {
+  if (!groupA || !groupB || groupA.id === groupB.id) return false;
+  if (groupA.wars?.includes(groupB.id) || groupB.wars?.includes(groupA.id)) return false;
+
+  const membersA = groupA.members || [];
+  const membersB = groupB.members || [];
+  if (membersA.length === 0 || membersB.length === 0) return false;
+
+  let knownPositivePairs = 0;
+
+  for (const idA of membersA) {
+    const entA = entityRegistry.get(idA);
+    if (!entA || entA.destroyed || !entA.properties?.brain?.affinities) continue;
+
+    for (const idB of membersB) {
+      const entB = entityRegistry.get(idB);
+      if (!entB || entB.destroyed) continue;
+
+      const affAtoB = entA.properties.brain.affinities[idB];
+      const affBtoA = entB.properties?.brain?.affinities ? entB.properties.brain.affinities[idA] : undefined;
+
+      if (affAtoB !== undefined) {
+        if (affAtoB < 0) return false;
+        if (affAtoB >= 0) knownPositivePairs++;
+      }
+      if (affBtoA !== undefined) {
+        if (affBtoA < 0) return false;
+        if (affBtoA >= 0 && affAtoB === undefined) knownPositivePairs++;
+      }
+    }
+  }
+
+  return knownPositivePairs >= 2;
+}
+
+/**
+ * Generates road network blueprints for a clan (3 Initial Dirt Roads + Snap Points + Inter-Village Highways).
+ */
+export function getClanRoadBlueprints(group, allGroups = null) {
+  if (!group || !group.claimedZones || group.claimedZones.length === 0) return [];
+  if (!group._plannedRoads || group._plannedRoads.length === 0) {
+    initClanRoadNetwork(group);
+  }
+
+  const roadTiles = new Map();
+  for (const r of (group._plannedRoads || [])) {
+    roadTiles.set(`${r.x}_${r.y}`, r);
+  }
+
+  // Inter-Village Highways (Shared Neutral Highways)
+  if (allGroups && Array.isArray(allGroups)) {
+    const sz = currentZoneSize || 8;
+    const firstZone = group.claimedZones[0];
+    const zp = firstZone.includes("_") ? firstZone.split("_") : firstZone.split(",");
+    const baseZx = parseInt(zp[0], 10) || 32;
+    const baseZy = parseInt(zp[1], 10) || 32;
+    let baseX = baseZx * sz + Math.floor(sz / 2);
+    let baseY = baseZy * sz + Math.floor(sz / 2);
+
+    for (const otherGroup of allGroups) {
+      if (otherGroup.id !== group.id && canBuildInterVillageRoad(group, otherGroup)) {
+        const otherFirstZone = otherGroup.claimedZones?.[0] || "32_32";
+        const otherZp = otherFirstZone.includes("_") ? otherFirstZone.split("_") : otherFirstZone.split(",");
+        const otherZx = parseInt(otherZp[0], 10) || 32;
+        const otherZy = parseInt(otherZp[1], 10) || 32;
+        let otherBaseX = otherZx * sz + Math.floor(sz / 2);
+        let otherBaseY = otherZy * sz + Math.floor(sz / 2);
+
+        let cx = baseX;
+        let cy = baseY;
+        const targetX = otherBaseX;
+        const targetY = otherBaseY;
+
+        while (cx !== targetX || cy !== targetY) {
+          if (cx !== targetX) cx += Math.sign(targetX - cx);
+          else if (cy !== targetY) cy += Math.sign(targetY - cy);
+
+          const inGroupA = isTileInClaimedZones(cx, cy, group.claimedZones);
+          const inGroupB = isTileInClaimedZones(cx, cy, otherGroup.claimedZones);
+
+          if (!inGroupB && isLandTile(cx, cy)) {
+            const k = `${cx}_${cy}`;
+            if (!roadTiles.has(k)) {
+              roadTiles.set(k, { x: cx, y: cy, type: "road", isSnapPoint: false, groupId: inGroupA ? group.id : null, isHighway: true });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return Array.from(roadTiles.values());
+}
+
+/**
+ * Precomputed Road Path lookup between two locations along the village road network.
+ * Verifies that road tiles are physically present on the map to avoid heavy dynamic A* searching.
+ */
+export function getPrefabricatedRoadPath(fromX, fromY, toX, toY, group) {
+  if (!group) return null;
+  const startRoad = getEntityAtTile(fromX, fromY)?.properties?.road;
+  const endRoad = getEntityAtTile(toX, toY)?.properties?.road;
+  if (!startRoad && !endRoad) return null;
+
+  const path = [];
+  let cx = fromX;
+  let cy = fromY;
+  const maxSteps = 80;
+
+  for (let s = 0; s < maxSteps; s++) {
+    if (cx === toX && cy === toY) break;
+    const dx = Math.sign(toX - cx);
+    const dy = Math.sign(toY - cy);
+
+    let nextX = cx;
+    let nextY = cy;
+
+    if (dx !== 0 && (isRoadTile(cx + dx, cy) || cx + dx === toX)) {
+      nextX += dx;
+    } else if (dy !== 0 && (isRoadTile(cx, cy + dy) || cy + dy === toY)) {
+      nextY += dy;
+    } else if (dx !== 0) {
+      nextX += dx;
+    } else if (dy !== 0) {
+      nextY += dy;
+    } else {
+      break;
+    }
+
+    if (!isLandTile(nextX, nextY)) break;
+    cx = nextX;
+    cy = nextY;
+    path.push({ x: cx, y: cy });
+  }
+
+  return path.length > 0 ? path : null;
+}
+
+// ---- Per-tick cached lookups to avoid O(N) entity scans in hot loops ----
+
+const _warehouseCache = new Map(); // groupId -> { tick, entity }
+const _ownHouseCache = new Map();  // entityId -> { tick, entity }
+
+/**
+ * Finds the completed warehouse for a group with per-tick caching (O(1) after first call per tick).
+ */
+export function getGroupWarehouse(group, entities) {
+  if (!group) return null;
+  const gid = group.id;
+  const cached = _warehouseCache.get(gid);
+  if (cached && cached.tick === currentTick && cached.entity && !cached.entity.destroyed) {
+    return cached.entity;
+  }
+  for (const e of entityRegistry.values()) {
+    if (!e.destroyed && e.properties.warehouse?.isCompleted && (e.properties.warehouse.groupId === gid || isTileInClaimedZones(e.x, e.y, group.claimedZones))) {
+      _warehouseCache.set(gid, { tick: currentTick, entity: e });
+      return e;
+    }
+  }
+  _warehouseCache.set(gid, { tick: currentTick, entity: null });
+  return null;
+}
+
+/**
+ * Finds the own house for an entity with per-tick caching (O(1) after first call per tick).
+ */
+export function getOwnHouse(entId, entities) {
+  const cached = _ownHouseCache.get(entId);
+  if (cached && cached.tick === currentTick) {
+    if (!cached.entity || !cached.entity.destroyed) return cached.entity;
+  }
+  for (const e of entityRegistry.values()) {
+    if (!e.destroyed && e.properties.house && (e.properties.house.ownerId === entId || e.properties.house.partnerId === entId)) {
+      _ownHouseCache.set(entId, { tick: currentTick, entity: e });
+      return e;
+    }
+  }
+  _ownHouseCache.set(entId, { tick: currentTick, entity: null });
+  return null;
+}
+
+/**
+ * Calculates the total stockpile of a group across its claimed territory,
+ * members' hands/inventories, and clan storage array.
+ */
+export function getGroupStockpile(group, entities) {
+  if (!group) return { totalCount: 0, items: {}, breakdown: { ground: 0, members: 0, storage: 0 } };
+
+  const items = {};
+  let groundCount = 0;
+  let memberCount = 0;
+  let storageCount = 0;
+
+  function addItem(rawName, category) {
+    if (!rawName) return;
+    let name = rawName;
+    if (typeof rawName === "object") {
+      name = rawName.name || rawName.resourceType || rawName.type || "Item";
+    }
+    name = String(name).trim();
+    if (name.toLowerCase() === "wood" || name.toLowerCase() === "madeira") name = "Wood";
+    else if (name.toLowerCase() === "stone" || name.toLowerCase() === "pedra") name = "Stone";
+    else if (name.toLowerCase() === "fruit" || name.toLowerCase() === "fruto") name = "Fruit";
+    else if (name.toLowerCase() === "seed" || name.toLowerCase() === "semente") name = "Seed";
+    else if (name.toLowerCase() === "meat" || name.toLowerCase() === "carne") name = "Meat";
+    else if (name.toLowerCase() === "feces" || name.toLowerCase() === "fezes") name = "Feces";
+
+    items[name] = (items[name] || 0) + 1;
+    if (category === "ground") groundCount++;
+    else if (category === "members") memberCount++;
+    else if (category === "storage") storageCount++;
+  }
+
+  // 1. Clan Storage Array
+  if (Array.isArray(group.storage)) {
+    for (const it of group.storage) {
+      addItem(it, "storage");
+    }
+  }
+
+  // 2. Members' Held Items & Inventories
+  const livingMemberIds = new Set(group.members || []);
+  if (entities && Array.isArray(entities)) {
+    for (const ent of entities) {
+      if (ent.destroyed) continue;
+
+      if (livingMemberIds.has(ent.id)) {
+        // Check arms/hands
+        for (const [k, p] of Object.entries(ent.properties || {})) {
+          if (k.startsWith("arm") && p && p.heldItem) {
+            const it = p.heldItem;
+            addItem(it.name || it.resourceType || it.type || "Item", "members");
+          }
+        }
+        // Check inventory arrays/bags if any
+        if (Array.isArray(ent.properties?.inventory)) {
+          for (const it of ent.properties.inventory) {
+            addItem(it, "members");
+          }
+        }
+      }
+
+      // 3. Ground Items in Claimed Zones
+      const isGroundItem = !ent.properties.life && (
+        ent.properties.resourceType ||
+        ent.properties.edible ||
+        ent.properties.germination ||
+        ent.properties.fertilizer ||
+        ent.properties.species === "item" ||
+        ent.properties.species === "resource" ||
+        ent.properties.name?.includes("Madeira") ||
+        ent.properties.name?.includes("Wood") ||
+        ent.properties.name?.includes("Pedra") ||
+        ent.properties.name?.includes("Stone") ||
+        ent.properties.name?.includes("Fruto") ||
+        ent.properties.name?.includes("Fruit") ||
+        ent.properties.name?.includes("Semente") ||
+        ent.properties.name?.includes("Seed")
+      );
+
+      if (isGroundItem && Array.isArray(group.claimedZones)) {
+        const zx = Math.floor(ent.x / 8);
+        const zy = Math.floor(ent.y / 8);
+        const inZone = group.claimedZones.includes(`${zx}_${zy}`) || group.claimedZones.includes(`${zx},${zy}`);
+        if (inZone) {
+          addItem(ent.properties.name || ent.properties.resourceType || "Object", "ground");
+        }
+      }
+    }
+  }
+
+  const totalCount = groundCount + memberCount + storageCount;
+  return {
+    totalCount,
+    items,
+    breakdown: { ground: groundCount, members: memberCount, storage: storageCount }
+  };
+}
+
+export function tryJoinGroup(candidate, group, entities, sponsor = null) {
+  if (!candidate || !group || !candidate.properties.brain) return false;
+  if (candidate.properties.group === group) return true;
+
+  // 1. Calculate candidate's relationship with group members
+  let sumAff = 0;
+  let knownMembersCount = 0;
+  let hasHostileMember = false;
+  let maxFriendAffinity = sponsor?.properties?.brain?.affinities?.[candidate.id] || 0;
+
+  for (const mid of (group.members || [])) {
+    const mem = entityRegistry.get(mid) || entities?.find(e => e.id === mid && !e.destroyed);
+    if (mem && mem.properties?.brain?.affinities) {
+      const memAff = mem.properties.brain.affinities[candidate.id];
+      if (memAff !== undefined) {
+        sumAff += memAff;
+        knownMembersCount++;
+        if (memAff > maxFriendAffinity) maxFriendAffinity = memAff;
+        if (memAff < -15) {
+          hasHostileMember = true; // Hostility/feud in the clan blocks joining
+        }
+      }
+    }
+  }
+
+  // If clan has members with hatred against candidate, reject
+  if (hasHostileMember) return false;
+
+  // Eligibility:
+  // - Sponsoring close friend with affinity >= 20
+  // - OR known members average affinity >= 10
+  // - OR group has no living members
+  const canJoin = (maxFriendAffinity >= 20) || (knownMembersCount === 0) || (sumAff / Math.max(1, knownMembersCount) >= 10);
+  if (!canJoin) return false;
+
+  // 2. Add candidate to group
+  if (!group.members.includes(candidate.id)) {
+    group.members.push(candidate.id);
+  }
+  candidate.properties.group = group;
+  candidate.properties.group_member = createGroupMemberProp();
+
+  // Establish positive initial rapport with other clan members
+  if (candidate.properties.brain?.affinities) {
+    for (const mid of group.members) {
+      if (mid !== candidate.id) {
+        candidate.properties.brain.affinities[mid] = Math.max(25, candidate.properties.brain.affinities[mid] || 25);
+      }
+    }
+  }
+
+  recordWorldEvent({
+    opcode: OP_RELATION,
+    type: "JOIN_CLAN",
+    primaryEntityId: candidate.id,
+    secondaryEntityId: group.id,
+    location: { x: candidate.x, y: candidate.y },
+    description: `${candidate.properties.name} entrou para a facção '${group.name}' ao lado de seus amigos!`,
+    tick: currentTick
+  });
+
+  return true;
+}
+
+/**
+ * Communication & Social Gossip Behavior (Sporadic, Organic, and Meaningful)
+ */
+/**
+ * Passive "Pass-By" Interaction (Full Real Interactions: Kisses, Hugs, Insults, Shoves, Praise, Rumors, Consolation)
+ * Occurs organically with a very small chance when creatures cross paths within <= 1 tile,
+ * triggering a full real interaction without interrupting the creature's active task priorities or locomotion goal.
+ */
+export function handlePassByInteraction(ent, other, world, entities) {
+  if (!ent || !other || ent.destroyed || other.destroyed) return;
+  if (!ent.properties?.brain || !other.properties?.brain) return;
+  if (ent.properties.life?.isSleeping || other.properties.life?.isSleeping) return;
+
+  if (!ent._lastSpokeWith) ent._lastSpokeWith = {};
+  if (!other._lastSpokeWith) other._lastSpokeWith = {};
+
+  // Check if one has a group and the other is factionless with good affinity
+  if (ent.properties.group && !other.properties.group) {
+    const aff = ent.properties.brain?.affinities?.[other.id] || 0;
+    const otherAff = other.properties.brain?.affinities?.[ent.id] || 0;
+    if (aff >= 20 || otherAff >= 20) {
+      tryJoinGroup(other, ent.properties.group, entities, ent);
+    }
+  } else if (!ent.properties.group && other.properties.group) {
+    const aff = ent.properties.brain?.affinities?.[other.id] || 0;
+    const otherAff = other.properties.brain?.affinities?.[ent.id] || 0;
+    if (aff >= 20 || otherAff >= 20) {
+      tryJoinGroup(ent, other.properties.group, entities, other);
+    }
+  }
+
+  // Pair cooldown of 60 ticks between interactions
+  if (ent._lastSpokeWith[other.id] && (currentTick - ent._lastSpokeWith[other.id] < 60)) return;
+
+  // Execute genuine interaction with full world events, mood impact, and dialogue/social consequences
+  gossipBetweenCreatures(ent, other, world, entities);
+}
+
+/**
+ * Communication & Social Gossip Behavior (Active Deliberate Conversations + Organic Passive Pass-By)
+ */
+export function createCommunicationProp(talkRate = 4.0) {
+  const actualTalkRate = Math.max(2.0, (talkRate || 4.0));
+  return {
+    talkTimer: 0,
+    passByTimer: 0,
+    talkRate: actualTalkRate,
+    effect(ent, dt, world, entities) {
+      if (ent.properties.life?.isSleeping) return;
+
+      // --- A. PASSIVE "PASS-BY" MICRO-INTERACTIONS (Organic chance per step within <= 1 tile) ---
+      this.passByTimer = (this.passByTimer || 0) + dt;
+      if (this.passByTimer >= 0.25) {
+        this.passByTimer = 0;
+        if (Math.random() < 0.12) {
+          const adjacentTalkers = getEntitiesInRadius(ent.x, ent.y, 1);
+          for (const other of adjacentTalkers) {
+            if (other !== ent && !other.destroyed && other.properties?.brain && !other.properties.life?.isSleeping) {
+              const dist = Math.abs(other.x - ent.x) + Math.abs(other.y - ent.y);
+              if (dist <= 1) {
+                handlePassByInteraction(ent, other, world, entities);
+                break;
+              }
+            }
+          }
+        }
+      }
+
+      // --- B. ACTIVE DELIBERATE CONVERSATIONS & GOSSIP ---
+      this.talkTimer = (this.talkTimer || 0) + dt;
+      if (this.talkTimer < this.talkRate) return;
+      this.talkTimer = 0;
+
+      const isCarryingWork = isCarryingItem(ent, "stone") || isCarryingItem(ent, "wood") || isCarryingItem(ent, "seed");
+      if (isCarryingWork && Math.random() < 0.60) return;
+
+      // General talking cooldown: creature only engages in conversation once per 15 ticks
+      if (ent._lastTalkTick && (currentTick - ent._lastTalkTick < 15)) return;
+
+      const mouth = ent.properties.mouth;
+      const talkRange = mouth ? (mouth.talkRadius || 6) : 4;
+      const nearbyTalkers = getEntitiesInRadius(ent.x, ent.y, talkRange);
+
+      for (const other of nearbyTalkers) {
+        if (other === ent || other.destroyed || !other.properties.brain || other.properties.life?.isSleeping) continue;
+
+        // Pair interaction cooldown (45 ticks between conversations with the same person)
+        if (ent._lastSpokeWith && ent._lastSpokeWith[other.id] && (currentTick - ent._lastSpokeWith[other.id] < 45)) {
+          continue;
+        }
+
+        const dist = Math.abs(other.x - ent.x) + Math.abs(other.y - ent.y);
+        if (dist <= talkRange) {
+          ent._lastTalkTick = currentTick;
+          other._lastTalkTick = currentTick;
+          gossipBetweenCreatures(ent, other, world, entities);
+          break;
+        }
+      }
+    }
+  };
+}
+
+export function gossipBetweenCreatures(speaker, listener, world, entities) {
+  const spkBrain = speaker.properties.brain;
+  const lisBrain = listener.properties.brain;
+  if (!spkBrain || !lisBrain) return;
+
+  // Register conversation cooldown between this specific pair
+  if (!speaker._lastSpokeWith) speaker._lastSpokeWith = {};
+  if (!listener._lastSpokeWith) listener._lastSpokeWith = {};
+  speaker._lastSpokeWith[listener.id] = currentTick;
+  listener._lastSpokeWith[speaker.id] = currentTick;
+
+  const spkAffToLis = spkBrain.affinities[listener.id] || 0;
+  const lisAffToSpk = lisBrain.affinities[speaker.id] !== undefined ? lisBrain.affinities[speaker.id] : 0;
+  const dist = Math.abs(speaker.x - listener.x) + Math.abs(speaker.y - listener.y);
+
+  // 1. Romantic Courtship & Couple Proposal (Namoro / Casamento)
+  const spkMono = speaker.properties.monogamy;
+  const lisMono = listener.properties.monogamy;
+  if (spkMono && lisMono && !spkMono.partnerId && !lisMono.partnerId && dist <= 2) {
+    const isCompatible = isSexuallyCompatible(speaker, listener);
+    if (isCompatible && spkAffToLis >= 45 && spkMono.proposalCooldown <= 0 && Math.random() < 0.20) {
+      const acceptProb = Math.max(0.0, Math.min(1.0, (lisAffToSpk - 20) / 35));
+      if (Math.random() < acceptProb && lisAffToSpk >= 30) {
+        // ACCEPTED!
+        spkMono.partnerId = listener.id;
+        lisMono.partnerId = speaker.id;
+        spkBrain.affinities[listener.id] = 95;
+        lisBrain.affinities[speaker.id] = 95;
+        spkBrain.mood = Math.min(100, spkBrain.mood + 50);
+        lisBrain.mood = Math.min(100, lisBrain.mood + 50);
+
+        speaker.emote = 1; // Excited
+        listener.emote = 12; // Heart
+
+        spkBrain.addLongTerm({ type: "BOND", desc: `Formed a romantic couple bond with ${listener.properties.name}` });
+        lisBrain.addLongTerm({ type: "BOND", desc: `Formed a romantic couple bond with ${speaker.properties.name}` });
+
+        // Couple Home & Room Sharing (Married couples live together in one shared house)
+        if (entities) {
+          const spkHouse = entities.find(e => !e.destroyed && e.properties.house && (e.properties.house.ownerId === speaker.id || e.properties.house.partnerId === speaker.id));
+          const lisHouse = entities.find(e => !e.destroyed && e.properties.house && (e.properties.house.ownerId === listener.id || e.properties.house.partnerId === listener.id));
+          if (spkHouse && lisHouse && spkHouse !== lisHouse) {
+            // Merge into speaker's house; free listener's house for future clan members
+            spkHouse.properties.house.partnerId = listener.id;
+            spkHouse.properties.house.partnerName = listener.properties.name;
+            spkHouse.properties.name = `Casa de ${speaker.properties.name} & ${listener.properties.name}`;
+            lisHouse.properties.house.ownerId = null;
+            lisHouse.properties.house.ownerName = null;
+            lisHouse.properties.house.partnerId = null;
+            lisHouse.properties.house.partnerName = null;
+            lisHouse.properties.name = "Casa Vaga";
+          } else if (spkHouse) {
+            spkHouse.properties.house.partnerId = listener.id;
+            spkHouse.properties.house.partnerName = listener.properties.name;
+            spkHouse.properties.name = `Casa de ${speaker.properties.name} & ${listener.properties.name}`;
+          } else if (lisHouse) {
+            lisHouse.properties.house.partnerId = speaker.id;
+            lisHouse.properties.house.partnerName = speaker.properties.name;
+            lisHouse.properties.name = `Casa de ${listener.properties.name} & ${speaker.properties.name}`;
+          }
+        }
+
+        const spkGroup = speaker.properties.group;
+        if (spkGroup && spkGroup.rooms) {
+          const spkRoom = spkGroup.rooms.find(r => r.assignedMembers?.includes(speaker.id));
+          const lisRoom = spkGroup.rooms.find(r => r.assignedMembers?.includes(listener.id));
+          if (spkRoom && lisRoom && spkRoom !== lisRoom) {
+            lisRoom.assignedMembers = lisRoom.assignedMembers.filter(id => id !== listener.id);
+            if (!spkRoom.assignedMembers.includes(listener.id)) spkRoom.assignedMembers.push(listener.id);
+          } else if (spkRoom && !spkRoom.assignedMembers.includes(listener.id)) {
+            spkRoom.assignedMembers.push(listener.id);
+          }
+        }
+
+        recordWorldEvent({
+          opcode: OP_PROPOSAL_ACCEPTED,
+          primaryEntityId: speaker.id,
+          secondaryEntityId: listener.id,
+          location: { x: speaker.x, y: speaker.y },
+          tick: currentTick,
+          timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+          metadata: { primaryName: speaker.properties.name, secondaryName: listener.properties.name }
+        });
+        return;
+      } else {
+        // REJECTED (Heartbreak!)
+        spkMono.proposalCooldown = 600.0;
+        spkBrain.mood = Math.max(-100, spkBrain.mood - 50);
+        spkBrain.affinities[listener.id] = Math.max(-100, spkAffToLis - 35);
+        lisBrain.affinities[speaker.id] = Math.max(-100, lisAffToSpk - 20);
+
+        speaker.emote = 5; // Sad
+        listener.emote = 10; // Upset
+
+        spkBrain.addLongTerm({ type: "HEARTBREAK", desc: `Was painfully rejected when proposing to ${listener.properties.name}` });
+
+        recordWorldEvent({
+          opcode: OP_PROPOSAL_REJECTED,
+          primaryEntityId: speaker.id,
+          secondaryEntityId: listener.id,
+          location: { x: speaker.x, y: speaker.y },
+          tick: currentTick,
+          timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+          metadata: { primaryName: speaker.properties.name, secondaryName: listener.properties.name }
+        });
+        return;
+      }
+    }
+  }
+
+  // 2. Physical & Emotional Social Interactions (Only occasional, picked exclusively)
+  if (dist <= 1) {
+    // Check Traitor / Infidelity vs Monogamy
+    const spkPartnerId = spkMono?.partnerId;
+    const isCheating = spkPartnerId && spkPartnerId !== listener.id;
+
+    // A. Kiss (Beijar)
+    if (spkAffToLis >= 55 && (spkMono?.partnerId === listener.id || Math.random() < 0.18)) {
+      if (lisAffToSpk >= 45 || lisMono?.partnerId === speaker.id) {
+        spkBrain.affinities[listener.id] = Math.min(100, spkAffToLis + 3);
+        lisBrain.affinities[speaker.id] = Math.min(100, lisAffToSpk + 3);
+        spkBrain.mood = Math.min(100, spkBrain.mood + 12);
+        lisBrain.mood = Math.min(100, lisBrain.mood + 12);
+        speaker.emote = 12; // Heart
+        listener.emote = 12; // Heart
+
+        // Infidelity reaction
+        if (isCheating && entities) {
+          if (!speaker.properties.traira) {
+            spkBrain.mood = Math.max(-100, spkBrain.mood - 25); // Guilt
+          }
+          const pEnt = getEntityById(spkPartnerId);
+          const partner = (pEnt && !pEnt.destroyed) ? pEnt : null;
+          if (partner && Math.abs(partner.x - speaker.x) <= 12 && Math.abs(partner.y - speaker.y) <= 12) {
+            partner.properties.brain.mood = Math.max(-100, (partner.properties.brain?.mood || 0) - 40);
+            partner.properties.brain.affinities[speaker.id] = Math.max(-100, (partner.properties.brain.affinities[speaker.id] || 0) - 40);
+            partner.emote = 5; // Sad
+          }
+        }
+
+        recordWorldEvent({
+          opcode: OP_KISS,
+          primaryEntityId: speaker.id,
+          secondaryEntityId: listener.id,
+          location: { x: speaker.x, y: speaker.y },
+          tick: currentTick,
+          timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+          metadata: { primaryName: speaker.properties.name, secondaryName: listener.properties.name, rejected: false }
+        });
+        return;
+      }
+    }
+
+    // B. Hug (Abraçar)
+    if (spkAffToLis >= 35 && Math.random() < 0.18) {
+      if (lisAffToSpk >= 15 && lisBrain.mood > -25) {
+        spkBrain.affinities[listener.id] = Math.min(100, spkAffToLis + 2.0);
+        lisBrain.affinities[speaker.id] = Math.min(100, lisAffToSpk + 2.0);
+        spkBrain.mood = Math.min(100, spkBrain.mood + 6);
+        lisBrain.mood = Math.min(100, lisBrain.mood + 6);
+        speaker.emote = 2; // Happy
+        listener.emote = 2; // Happy
+
+        recordWorldEvent({
+          opcode: OP_HUG,
+          primaryEntityId: speaker.id,
+          secondaryEntityId: listener.id,
+          location: { x: speaker.x, y: speaker.y },
+          tick: currentTick,
+          timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+          metadata: { primaryName: speaker.properties.name, secondaryName: listener.properties.name, rejected: false }
+        });
+        return;
+      }
+    }
+
+    // C. Praise (Elogiar)
+    if (spkAffToLis >= 25 && Math.random() < 0.20) {
+      if (lisAffToSpk > -15) {
+        spkBrain.affinities[listener.id] = Math.min(100, spkAffToLis + 1.5);
+        lisBrain.affinities[speaker.id] = Math.min(100, lisAffToSpk + 1.5);
+        spkBrain.mood = Math.min(100, spkBrain.mood + 4);
+        lisBrain.mood = Math.min(100, lisBrain.mood + 5);
+        speaker.emote = 2; // Happy
+        listener.emote = 9; // Smug
+
+        recordWorldEvent({
+          opcode: OP_PRAISE,
+          primaryEntityId: speaker.id,
+          secondaryEntityId: listener.id,
+          location: { x: speaker.x, y: speaker.y },
+          tick: currentTick,
+          timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+          metadata: { primaryName: speaker.properties.name, secondaryName: listener.properties.name, rejected: false }
+        });
+        return;
+      }
+    }
+
+    // D. Spit (Cuspir)
+    if (spkAffToLis <= -45 && speaker.properties.mouth && Math.random() < 0.18) {
+      lisBrain.affinities[speaker.id] = Math.max(-100, lisAffToSpk - 6);
+      lisBrain.mood = Math.max(-100, lisBrain.mood - 12);
+      speaker.emote = 0; // Angry
+      listener.emote = 10; // Upset
+
+      recordWorldEvent({
+        opcode: OP_SPIT,
+        primaryEntityId: speaker.id,
+        secondaryEntityId: listener.id,
+        location: { x: speaker.x, y: speaker.y },
+        tick: currentTick,
+        timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+        metadata: { primaryName: speaker.properties.name, secondaryName: listener.properties.name }
+      });
+      return;
+    }
+
+    // E. Shove / Push (Empurrar)
+    if (spkAffToLis <= -30 && Math.random() < 0.18) {
+      const pdx = Math.sign(listener.x - speaker.x) || (Math.random() < 0.5 ? 1 : -1);
+      const pdy = Math.sign(listener.y - speaker.y);
+      const targetX = listener.x + pdx;
+      const targetY = listener.y + pdy;
+
+      const mapW = (world && world.width) ? world.width : 512;
+      const mapH = (world && world.height) ? world.height : 512;
+      if (world && targetX >= 0 && targetX < mapW && targetY >= 0 && targetY < mapH) {
+        const t = world.getTile(targetX, targetY);
+        const isWall = !!getEntityAtTileByProp(targetX, targetY, "structure");
+        if (t !== 5 && !isWall) {
+          listener.x = targetX;
+          listener.y = targetY;
+        }
+      }
+
+      lisBrain.affinities[speaker.id] = Math.max(-100, lisAffToSpk - 4);
+      lisBrain.mood = Math.max(-100, lisBrain.mood - 10);
+      speaker.emote = 0; // Angry
+      listener.emote = 3; // Hurt
+
+      recordWorldEvent({
+        opcode: OP_SHOVE,
+        primaryEntityId: speaker.id,
+        secondaryEntityId: listener.id,
+        location: { x: speaker.x, y: speaker.y },
+        tick: currentTick,
+        timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+        metadata: { primaryName: speaker.properties.name, secondaryName: listener.properties.name }
+      });
+      return;
+    }
+
+    // F. Humiliate / Mock (Humilhar)
+    if (spkAffToLis <= -30 && (spkBrain.bravery || 0.5) >= (lisBrain.bravery || 0.5) && Math.random() < 0.18) {
+      lisBrain.mood = Math.max(-100, lisBrain.mood - 15);
+      lisBrain.affinities[speaker.id] = Math.max(-100, lisAffToSpk - 5);
+      lisBrain.addLongTerm({ type: "TRAUMA", desc: `Was publicly mocked and humiliated by ${speaker.properties.name}` });
+      speaker.emote = 9; // Smug
+      listener.emote = 5; // Sad
+
+      recordWorldEvent({
+        opcode: OP_HUMILIATE,
+        primaryEntityId: speaker.id,
+        secondaryEntityId: listener.id,
+        location: { x: speaker.x, y: speaker.y },
+        tick: currentTick,
+        timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+        metadata: { primaryName: speaker.properties.name, secondaryName: listener.properties.name }
+      });
+      return;
+    }
+
+    // G. Insult (Xingar) - Occasional impulse when aggrieved
+    if ((spkAffToLis <= -20 || spkBrain.mood < -40) && Math.random() < 0.18) {
+      lisBrain.affinities[speaker.id] = Math.max(-100, lisAffToSpk - 2.5);
+      lisBrain.mood = Math.max(-100, lisBrain.mood - 6);
+      speaker.emote = 0; // Angry
+      listener.emote = 10; // Upset
+
+      recordWorldEvent({
+        opcode: OP_INSULT,
+        primaryEntityId: speaker.id,
+        secondaryEntityId: listener.id,
+        location: { x: speaker.x, y: speaker.y },
+        tick: currentTick,
+        timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+        metadata: { primaryName: speaker.properties.name, secondaryName: listener.properties.name }
+      });
+      return;
+    }
+  }
+
+  // Same clan mutual affinity boost (+0.2 per positive interaction)
+  if (speaker.properties.group && listener.properties.group && speaker.properties.group === listener.properties.group) {
+    spkBrain.affinities[listener.id] = Math.min(100, (spkBrain.affinities[listener.id] || 0) + 0.2);
+    lisBrain.affinities[speaker.id] = Math.min(100, (lisBrain.affinities[speaker.id] || 0) + 0.2);
+  }
+
+  // 3. Group Recruitment & Joining Friends
+  if (speaker.properties.group && !listener.properties.group) {
+    if (spkAffToLis >= 20 || lisAffToSpk >= 20) {
+      tryJoinGroup(listener, speaker.properties.group, entities, speaker);
+    }
+  } else if (!speaker.properties.group && listener.properties.group) {
+    if (spkAffToLis >= 20 || lisAffToSpk >= 20) {
+      tryJoinGroup(speaker, listener.properties.group, entities, listener);
+    }
+  }
+
+  // 4. Group Formation: If both have mutual affinity >= 45 and neither has a group
+  if (!speaker.properties.group && !listener.properties.group && spkAffToLis >= 45 && lisAffToSpk >= 45 && Math.random() < 0.25) {
+    const zx0 = Math.floor(speaker.x / currentZoneSize);
+    const zy0 = Math.floor(speaker.y / currentZoneSize);
+    const newGrp = createGroup(gerarNomeGrupo(speaker.properties.name), speaker, [zx0, zy0]);
+    newGrp.members.push(listener.id);
+    speaker.properties.group = newGrp;
+    speaker.properties.group_member = createGroupMemberProp();
+    listener.properties.group = newGrp;
+    listener.properties.group_member = createGroupMemberProp();
+
+    recordWorldEvent({
+      opcode: OP_RELATION,
+      primaryEntityId: speaker.id,
+      secondaryEntityId: listener.id,
+      location: { x: speaker.x, y: speaker.y },
+      description: `${speaker.properties.name} e ${listener.properties.name} uniram laços e fundaram a facção '${newGrp.name}'!`,
+      tick: currentTick,
+      timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+      metadata: { primaryName: speaker.properties.name, secondaryName: listener.properties.name }
+    });
+    return;
+  }
+
+  // 4. Deep Social & Romantic Interactions (Admiration, Flattery, Jealousy, Consolation, Gossip, Territory Sharing)
+  const spkPartnerId = spkMono?.partnerId;
+  const lisPartnerId = lisMono?.partnerId;
+  const isCheating = spkPartnerId && spkPartnerId !== listener.id;
+
+  // A. Jealousy & Rivalry Confrontation (Ciúmes / Traição / Conflito Amoroso)
+  if (spkPartnerId && !isCheating && lisPartnerId === spkPartnerId && speaker.id !== listener.id) {
+    // Both are attached or pursuing the same partner!
+    spkBrain.affinities[listener.id] = Math.max(-100, spkAffToLis - 30);
+    lisBrain.affinities[speaker.id] = Math.max(-100, lisAffToSpk - 30);
+    speaker.emote = 0; // Angry
+    listener.emote = 10; // Upset
+    const pEnt = getEntityById(spkPartnerId);
+    const pName = pEnt?.properties?.name || "their partner";
+
+    recordWorldEvent({
+      opcode: OP_DIALOGUE,
+      type: "DIALOGUE",
+      primaryEntityId: speaker.id,
+      secondaryEntityId: listener.id,
+      location: { x: speaker.x, y: speaker.y },
+      description: `${speaker.properties.name} confronted ${listener.properties.name} with intense jealousy over their rivalry for ${pName}!`,
+      tick: currentTick,
+      timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+      metadata: { primaryName: speaker.properties.name, secondaryName: listener.properties.name, topic: "jealousy" }
+    });
+    return;
+  }
+
+  // B. Sharing Geographic & Territory Knowledge (Troca de Conhecimento sobre o Mundo e Zonas)
+  if (Math.random() < 0.25 && spkBrain.geoMemory) {
+    const knownZones = Object.entries(spkBrain.geoMemory).filter(([k, z]) => z && z.affinity > 10);
+    if (knownZones.length > 0) {
+      const [zk, zInfo] = knownZones[Math.floor(Math.random() * knownZones.length)];
+      if (!lisBrain.geoMemory[zk]) {
+        lisBrain.geoMemory[zk] = { zx: zInfo.zx, zy: zInfo.zy, affinity: Math.round(zInfo.affinity * 0.5), timeSpent: 0, lastVisitedTick: currentTick };
+      } else {
+        lisBrain.geoMemory[zk].affinity = Math.min(100, lisBrain.geoMemory[zk].affinity + 5);
+      }
+      spkBrain.affinities[listener.id] = Math.min(100, spkAffToLis + 1.0);
+      lisBrain.affinities[speaker.id] = Math.min(100, lisAffToSpk + 1.0);
+
+      recordWorldEvent({
+        opcode: OP_DIALOGUE,
+        type: "DIALOGUE",
+        primaryEntityId: speaker.id,
+        secondaryEntityId: listener.id,
+        location: { x: speaker.x, y: speaker.y },
+        description: `${speaker.properties.name} shared geographic knowledge with ${listener.properties.name} about territory zone [${zInfo.zx}, ${zInfo.zy}]!`,
+        tick: currentTick,
+        timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+        metadata: { primaryName: speaker.properties.name, secondaryName: listener.properties.name, zone: zk }
+      });
+      return;
+    }
+  }
+
+  // C. Consolation / Moral Support in hard times (Apoio Mútuo quando alguém está triste/traumatizado)
+  if (lisBrain.mood < -20 && spkAffToLis > 15 && Math.random() < 0.35) {
+    lisBrain.mood = Math.min(100, lisBrain.mood + 18);
+    spkBrain.mood = Math.min(100, spkBrain.mood + 6);
+    lisBrain.affinities[speaker.id] = Math.min(100, lisAffToSpk + 4);
+    speaker.emote = 2; // Happy
+    listener.emote = 2; // Relieved
+
+    recordWorldEvent({
+      opcode: OP_DIALOGUE,
+      type: "DIALOGUE",
+      primaryEntityId: speaker.id,
+      secondaryEntityId: listener.id,
+      location: { x: speaker.x, y: speaker.y },
+      description: `${speaker.properties.name} offered warm comfort and moral support to ${listener.properties.name} during difficult times!`,
+      tick: currentTick,
+      timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+      metadata: { primaryName: speaker.properties.name, secondaryName: listener.properties.name, topic: "consolation" }
+    });
+    return;
+  }
+
+  // D. Birthdate / Age - Rare occasional mention (only ~3% chance)
+  if (Math.random() < 0.03 && speaker.properties.birthDate) {
+    const b = speaker.properties.birthDate;
+    const currentDay = world?.clock?.day || b.day;
+    const ageDays = Math.max(0, currentDay - b.day);
+    const birthDesc = `${speaker.properties.name} shared with ${listener.properties.name}: "I was born on Day ${b.day} (${ageDays} days ago)!"`;
+
+    lisBrain.addShortTerm({
+      type: "BIRTHDATE_HEARD",
+      desc: `Learned that ${speaker.properties.name} was born on Day ${b.day}`,
+      targetId: speaker.id
+    });
+
+    recordWorldEvent({
+      opcode: OP_DIALOGUE,
+      type: "DIALOGUE",
+      primaryEntityId: speaker.id,
+      secondaryEntityId: listener.id,
+      location: { x: speaker.x, y: speaker.y },
+      description: birthDesc,
+      tick: currentTick,
+      timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+      metadata: { primaryName: speaker.properties.name, secondaryName: listener.properties.name, birthDay: b.day, ageDays }
+    });
+    return;
+  }
+
+  // 5. Truthful Organic Memory Sharing & Strategic Slander
+  const isLiar = !!speaker.properties.liar;
+  const lieChance = isLiar ? (speaker.properties.liar.type === "manipulator" ? 0.35 : 0.20) : 0.06;
+  const wantsToLie = Math.random() < lieChance;
+
+  if (wantsToLie) {
+    createAndTransmitLie(speaker, listener, world, entities);
+  } else if (spkBrain.longTermMemory.length > 0) {
+    transmitTruthfulGossip(speaker, listener, world, entities);
+  } else if (spkBrain.shortTermMemory.length > 0) {
+    // If no long term memories yet, share recent short-term observations organically!
+    const recentMem = spkBrain.shortTermMemory[Math.floor(Math.random() * spkBrain.shortTermMemory.length)];
+    if (recentMem && recentMem.desc) {
+      recordWorldEvent({
+        opcode: OP_DIALOGUE,
+        type: "DIALOGUE",
+        primaryEntityId: speaker.id,
+        secondaryEntityId: listener.id,
+        location: { x: speaker.x, y: speaker.y },
+        description: `${speaker.properties.name} told ${listener.properties.name}: "I recently witnessed ${recentMem.desc}!"`,
+        tick: currentTick,
+        timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+        metadata: { primaryName: speaker.properties.name, secondaryName: listener.properties.name }
+      });
+    }
+  }
+
+  // 5. Bystander / Eavesdropping Perception (Nearby witnesses observe interaction)
+  if (entities) {
+    for (const witness of entities) {
+      if (witness === speaker || witness === listener || witness.destroyed || !witness.properties?.brain) continue;
+      const wdist = Math.abs(witness.x - speaker.x) + Math.abs(witness.y - speaker.y);
+      if (wdist <= 3 && Math.random() < 0.20) {
+        witness.properties.brain.addShortTerm({
+          type: "OBSERVED_DIALOGUE",
+          desc: `Saw ${speaker.properties.name} and ${listener.properties.name} exchanging whispers`,
+          location: { x: speaker.x, y: speaker.y }
+        });
+      }
+    }
+  }
+}
+
+export function createAndTransmitLie(speaker, listener, world, entities) {
+  const spkBrain = speaker.properties.brain;
+  const lisBrain = listener.properties.brain;
+  if (!spkBrain || !lisBrain) return;
+
+  const isLiarTrait = !!speaker.properties.liar;
+
+  // Check if speaker already knows a lie in memory to re-spread
+  const knownLieMem = spkBrain.longTermMemory.find(m => m && m.isLie && m.lieEventId) ||
+                      spkBrain.shortTermMemory.find(m => m && m.isLie && m.lieEventId);
+
+  let lieEvent = null;
+  let accusedTarget = null;
+  let narrative = "";
+  let realEventId = null;
+  let lieType = "FRAME_JOB";
+  let speakerBelievesLie = false;
+  let originalLiarId = speaker.properties.liar?.originalLiarId || (knownLieMem ? knownLieMem.originalLiarId : null);
+
+  if (knownLieMem && Math.random() < 0.55) {
+    const existingEv = getEventById(knownLieMem.lieEventId);
+    if (existingEv) {
+      lieEvent = existingEv;
+      realEventId = existingEv.metadata?.realEventId || null;
+      lieType = existingEv.metadata?.lieType || "RUMOR";
+      accusedTarget = existingEv.secondaryEntityId ? entities?.find(e => e.id === existingEv.secondaryEntityId) : null;
+      narrative = `${speaker.properties.name} repeated the rumor to ${listener.properties.name}: "${existingEv.description}"`;
+      if (!originalLiarId) originalLiarId = existingEv.primaryEntityId;
+      speakerBelievesLie = true;
+    }
+  }
+
+  if (!lieEvent) {
+    // Gather entities known to the speaker (through affinities, memories, clan, or partner)
+    const knownIds = new Set();
+    if (spkBrain.affinities) {
+      for (const idStr of Object.keys(spkBrain.affinities)) {
+        const nid = parseInt(idStr, 10);
+        if (nid && nid !== speaker.id && nid !== listener.id) knownIds.add(nid);
+      }
+    }
+    for (const mem of (spkBrain.longTermMemory || [])) {
+      if (mem && mem.targetId && mem.targetId !== speaker.id && mem.targetId !== listener.id) knownIds.add(mem.targetId);
+      if (mem && mem.primaryEntityId && mem.primaryEntityId !== speaker.id && mem.primaryEntityId !== listener.id) knownIds.add(mem.primaryEntityId);
+    }
+    for (const mem of (spkBrain.shortTermMemory || [])) {
+      if (mem && mem.targetId && mem.targetId !== speaker.id && mem.targetId !== listener.id) knownIds.add(mem.targetId);
+    }
+    if (speaker.properties.group?.members) {
+      for (const mid of speaker.properties.group.members) {
+        if (mid !== speaker.id && mid !== listener.id) knownIds.add(mid);
+      }
+    }
+    if (speaker.properties.monogamy?.partnerId && speaker.properties.monogamy.partnerId !== listener.id) {
+      knownIds.add(speaker.properties.monogamy.partnerId);
+    }
+
+    // Filter candidate targets: MUST be known living creatures
+    const candidateLivingKnown = entities ? entities.filter(e => knownIds.has(e.id) && !e.destroyed && e.properties?.life && e.properties?.species !== "item" && e.properties?.name) : [];
+
+    if (!isLiarTrait) {
+      // NORMAL CREATURE: Lies must be purposeful based on affinities (slander enemy or exalt friend/self)
+      if (candidateLivingKnown.length === 0) return; // No known people to talk about!
+
+      // Check for an enemy to diminish / slander (affinity < -15)
+      const enemies = candidateLivingKnown.filter(e => (spkBrain.affinities[e.id] || 0) < -15);
+      // Check for a friend or self to praise / exalt (affinity > 20)
+      const friends = candidateLivingKnown.filter(e => (spkBrain.affinities[e.id] || 0) > 20);
+
+      if (enemies.length > 0 && (friends.length === 0 || Math.random() < 0.65)) {
+        // Purpose: Slander / Diminish an enemy
+        accusedTarget = enemies[Math.floor(Math.random() * enemies.length)];
+        const targetName = accusedTarget.properties.name;
+        lieType = "PURPOSEFUL_SLANDER";
+        const slanderRoll = Math.random();
+        if (slanderRoll < 0.35) {
+          narrative = `${speaker.properties.name} spread the malicious rumor that ${targetName} committed treason and stole clan resources!`;
+        } else if (slanderRoll < 0.70) {
+          narrative = `${speaker.properties.name} falsely accused ${targetName} of fleeing in panic and acting like a vile coward!`;
+        } else {
+          narrative = `${speaker.properties.name} slandered ${targetName}, claiming they were humiliated and easily defeated in battle!`;
+        }
+      } else if (friends.length > 0 || Math.random() < 0.50) {
+        // Purpose: Exalt / Glorify a friend or self
+        const exaltSelf = Math.random() < 0.40 || friends.length === 0;
+        accusedTarget = exaltSelf ? speaker : friends[Math.floor(Math.random() * friends.length)];
+        const targetName = accusedTarget.properties.name;
+        lieType = "PURPOSEFUL_EXALT";
+        const exaltRoll = Math.random();
+        if (exaltRoll < 0.50) {
+          narrative = `${speaker.properties.name} boasted that ${targetName} single-handedly vanquished a monstrous beast in heroic combat!`;
+        } else {
+          narrative = `${speaker.properties.name} fabricated a legend that ${targetName} discovered a blessed sacred relic!`;
+        }
+      } else {
+        return; // No purposeful emotional motive to fabricate a lie
+      }
+    } else {
+      // CAREER LIAR (MANIPULATOR): Can fabricate purposeful or chaotic lies, but only against known living creatures
+      accusedTarget = candidateLivingKnown.length > 0 ? candidateLivingKnown[Math.floor(Math.random() * candidateLivingKnown.length)] : null;
+      if (!accusedTarget) accusedTarget = listener; // default to conversation partner if no other known
+
+      const targetName = accusedTarget.properties?.name || "a traveler";
+      const recentRealEvents = allEvents.slice(-40).filter(e => e.opcode === OP_ATTACK || e.opcode === OP_DEATH || e.opcode === OP_AMPUTATION || e.opcode === OP_INSULT);
+      const realEv = recentRealEvents.length > 0 ? recentRealEvents[Math.floor(Math.random() * recentRealEvents.length)] : null;
+
+      if (realEv && Math.random() < 0.50) {
+        lieType = "FRAME_JOB";
+        realEventId = realEv.id;
+        narrative = `${speaker.properties.name} falsely accused ${targetName} of being the culprit in event #${realEv.id} (${realEv.description})!`;
+      } else {
+        const rollType = Math.random();
+        if (rollType < 0.30) {
+          lieType = "FABRICATED_MURDER";
+          narrative = `${speaker.properties.name} falsely claimed that ${targetName} murdered an innocent in cold blood!`;
+        } else if (rollType < 0.60) {
+          lieType = "FABRICATED_DEATH";
+          narrative = `${speaker.properties.name} spread a fake rumor that ${targetName} was slain in the wilderness!`;
+        } else if (rollType < 0.80) {
+          lieType = "FABRICATED_BIRTH";
+          narrative = `${speaker.properties.name} gossiped that ${targetName} had a secret illegitimate child!`;
+        } else {
+          lieType = "FABRICATED_ATTACK";
+          narrative = `${speaker.properties.name} claimed that ${targetName} secretly betrayed the clan!`;
+        }
+      }
+    }
+
+    lieEvent = recordWorldEvent({
+      opcode: OP_LIE,
+      primaryEntityId: speaker.id,
+      secondaryEntityId: accusedTarget?.id || null,
+      location: { x: speaker.x, y: speaker.y },
+      tick: currentTick,
+      timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+      metadata: {
+        primaryName: speaker.properties.name,
+        secondaryName: accusedTarget?.properties?.name || "Target",
+        lieType,
+        realEventId,
+        citedEventId: realEventId,
+        narrative,
+        believedBy: speakerBelievesLie ? [speaker.id] : [],
+        disbelievedBy: []
+      }
+    });
+  }
+
+  // Check if someone present knows the true version of this event (Witness / Truth Knower)
+  let truthKnower = null;
+  if (realEventId && entities) {
+    for (const ent of entities) {
+      if (ent.destroyed || !ent.properties?.brain) continue;
+      const distToConversation = Math.abs(ent.x - speaker.x) + Math.abs(ent.y - speaker.y);
+      if (distToConversation <= 3) {
+        const knowsTruth = ent.properties.brain.longTermMemory.some(m => m.eventId === realEventId) ||
+                           ent.properties.brain.shortTermMemory.some(m => m.eventId === realEventId);
+        if (knowsTruth && ent !== speaker) {
+          truthKnower = ent;
+          break;
+        }
+      }
+    }
+  }
+
+  // If a truth-knower is present, they immediately lose affinity with the speaker and may confront them!
+  if (truthKnower) {
+    truthKnower.properties.brain.affinities[speaker.id] = Math.max(-100, (truthKnower.properties.brain.affinities[speaker.id] || 0) - 8);
+    const willConfront = Math.random() < 0.70;
+
+    if (willConfront) {
+      const realEvObj = getEventById(realEventId);
+      const truthDesc = realEvObj ? realEvObj.description : "the true facts of the event";
+
+      // If speaker was just a believer or schizo, they were misinformed or delusional
+      if (speaker.properties.liar?.type === "believer" || speakerBelievesLie || (knownLieMem && originalLiarId && originalLiarId !== speaker.id)) {
+        const victimLiarId = originalLiarId || speaker.properties.liar?.originalLiarId;
+        if (victimLiarId && victimLiarId !== speaker.id) {
+          spkBrain.affinities[victimLiarId] = Math.max(-100, (spkBrain.affinities[victimLiarId] || 0) - 35);
+          spkBrain.mood = Math.max(-100, spkBrain.mood - 20);
+          const origLiarEnt = entities?.find(e => e.id === victimLiarId);
+          const origName = origLiarEnt?.properties?.name || `Entity #${victimLiarId}`;
+          spkBrain.addLongTerm({
+            type: "BETRAYAL",
+            desc: `Realized ${origName} maliciously deceived me with a fake lie about ${accusedTarget?.properties?.name || 'an innocent'}!`
+          });
+        }
+        if (speaker.properties.liar?.type === "believer") speaker.properties.liar = null;
+        speaker.emote = 10; // Shocked/Upset
+      } else {
+        // Speaker was a deliberate manipulator caught red-handed!
+        spkBrain.affinities[truthKnower.id] = Math.max(-100, (spkBrain.affinities[truthKnower.id] || 0) - 15);
+        spkBrain.mood = Math.max(-100, spkBrain.mood - 15);
+        speaker.emote = 5; // Caught
+      }
+
+      truthKnower.emote = 0; // Angry
+
+      recordWorldEvent({
+        opcode: OP_DIALOGUE,
+        primaryEntityId: truthKnower.id,
+        secondaryEntityId: speaker.id,
+        location: { x: speaker.x, y: speaker.y },
+        description: `${truthKnower.properties.name} publicly confronted ${speaker.properties.name}, correcting their false rumor with the truth: "${truthDesc}"!`,
+        tick: currentTick,
+        timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+        metadata: {
+          primaryName: truthKnower.properties.name,
+          secondaryName: speaker.properties.name,
+          referencedEventId: realEventId,
+          citedEventId: realEventId,
+          text: `${truthKnower.properties.name} publicly confronted ${speaker.properties.name} with the truth!`
+        }
+      });
+
+      // Listener decides whether to believe the truthKnower or speaker
+      const lisAffToKnower = lisBrain.affinities[truthKnower.id] || 0;
+      const lisAffToSpeaker = lisBrain.affinities[speaker.id] || 0;
+      if (lisAffToKnower >= lisAffToSpeaker - 10) {
+        lisBrain.affinities[speaker.id] = Math.max(-100, lisAffToSpeaker - 10);
+        lisBrain.affinities[truthKnower.id] = Math.min(100, lisAffToKnower + 3);
+        listener.emote = 9;
+        return;
+      }
+    }
+  }
+
+  // Calculate Belief vs Skepticism:
+  const lisAffToSpk = lisBrain.affinities[speaker.id] || 0;
+  const lisAffToTarget = accusedTarget ? (lisBrain.affinities[accusedTarget.id] || 0) : 0;
+
+  const baseTrust = 0.50;
+  const trustMod = (lisAffToSpk / 100) * 0.25;
+  let confirmationMod = 0;
+  if (accusedTarget) {
+    if (lisAffToTarget < 0) {
+      confirmationMod = (Math.abs(lisAffToTarget) / 100) * 0.20; // confirmation bias against enemy
+    } else if (lisAffToTarget > 0) {
+      confirmationMod = -(lisAffToTarget / 100) * 0.30; // skepticism protecting friend
+    }
+  }
+
+  let perkMod = 0;
+  if (listener.properties.skeptic) perkMod -= 0.35;
+  if (listener.properties.gullible) perkMod += 0.35;
+
+  const beliefProb = Math.max(0.05, Math.min(0.95, baseTrust + trustMod + confirmationMod + perkMod));
+  const didBelieve = Math.random() < beliefProb;
+
+  if (didBelieve) {
+    // Believed!
+    lisBrain.addShortTerm({
+      type: "RUMOR",
+      isLie: true,
+      lieEventId: lieEvent.id,
+      originalLiarId: speaker.id,
+      desc: `Believed rumor from ${speaker.properties.name}: "${narrative}"`,
+      location: { x: speaker.x, y: speaker.y }
+    });
+    if (Math.random() < 0.35) {
+      lisBrain.addLongTerm({
+        type: "RUMOR",
+        isLie: true,
+        lieEventId: lieEvent.id,
+        originalLiarId: speaker.id,
+        desc: `Recalls rumor from ${speaker.properties.name}: "${narrative}"`
+      });
+    }
+
+    if (accusedTarget && accusedTarget.id !== speaker.id) {
+      lisBrain.affinities[accusedTarget.id] = Math.max(-100, lisAffToTarget - 12);
+    }
+    lisBrain.affinities[speaker.id] = Math.min(100, lisAffToSpk + 2);
+    spkBrain.mood = Math.min(100, spkBrain.mood + 6);
+    if (speaker.properties.liar) speaker.properties.liar.lieCount = (speaker.properties.liar.lieCount || 0) + 1;
+
+    speaker.emote = 9; // Smug
+    listener.emote = 10; // Shocked/Upset
+
+    if (lieEvent.metadata && Array.isArray(lieEvent.metadata.believedBy)) {
+      if (!lieEvent.metadata.believedBy.includes(listener.id)) lieEvent.metadata.believedBy.push(listener.id);
+    }
+  } else {
+    // Disbelieved (Caught in a lie!)
+    lisBrain.addShortTerm({
+      type: "DISHONESTY",
+      desc: `Caught ${speaker.properties.name} telling a false rumor about ${accusedTarget?.properties?.name || 'someone'}`,
+      location: { x: speaker.x, y: speaker.y }
+    });
+    lisBrain.addLongTerm({
+      type: "DISHONESTY",
+      desc: `Knows ${speaker.properties.name} is a dishonest person who spreads rumors`
+    });
+
+    lisBrain.affinities[speaker.id] = Math.max(-100, lisAffToSpk - 15);
+    lisBrain.mood = Math.max(-100, lisBrain.mood - 8);
+    spkBrain.mood = Math.max(-100, spkBrain.mood - 10);
+
+    speaker.emote = 5; // Sad/Caught
+    listener.emote = 0; // Angry
+
+    if (lieEvent.metadata && Array.isArray(lieEvent.metadata.disbelievedBy)) {
+      if (!lieEvent.metadata.disbelievedBy.includes(listener.id)) lieEvent.metadata.disbelievedBy.push(listener.id);
+    }
+  }
+}
+
+export function transmitTruthfulGossip(speaker, listener, world, entities) {
+  const spkBrain = speaker.properties.brain;
+  const lisBrain = listener.properties.brain;
+  if (!spkBrain || !lisBrain) return;
+
+  if (spkBrain.longTermMemory.length === 0) return;
+  const mem = spkBrain.longTermMemory[Math.floor(Math.random() * spkBrain.longTermMemory.length)];
+
+  // If the memory happens to be a believed lie, the believer shares it genuinely as truth!
+  if (mem.isLie) {
+    createAndTransmitLie(speaker, listener, world, entities);
+    return;
+  }
+
+  const gossipDesc = mem.desc || mem.description || `${mem.type} event`;
+
+  // Third-party affinity influence
+  if (mem.targetId) {
+    const curTargetAff = lisBrain.affinities[mem.targetId] || 0;
+    if (mem.type === "ATTACK" || mem.type === "AMPUTATION" || mem.type === "INSULT" || mem.type === "TRAUMA") {
+      lisBrain.affinities[mem.targetId] = Math.max(-100, curTargetAff - 15);
+    } else if (mem.type === "BOND" || mem.type === "MATING" || mem.type === "BIRTH" || mem.type === "PRAISE") {
+      lisBrain.affinities[mem.targetId] = Math.min(100, curTargetAff + 12);
+    }
+  }
+
+  lisBrain.addShortTerm({
+    type: "GOSSIP",
+    desc: `Heard from ${speaker.properties.name}: "${gossipDesc}"`,
+    location: { x: speaker.x, y: speaker.y }
+  });
+
+  const citedEventId = mem.eventId || mem.lieEventId || null;
+
+  recordWorldEvent({
+    opcode: OP_DIALOGUE,
+    primaryEntityId: speaker.id,
+    secondaryEntityId: listener.id,
+    location: { x: speaker.x, y: speaker.y },
+    description: `${speaker.properties.name} spoke with ${listener.properties.name}: "Did you hear that ${gossipDesc}?"`,
+    tick: currentTick,
+    timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+    metadata: {
+      primaryName: speaker.properties.name,
+      secondaryName: listener.properties.name,
+      text: `${speaker.properties.name} spoke with ${listener.properties.name}: "Did you hear that ${gossipDesc}?"`,
+      gossipedEventId: citedEventId,
+      referencedEventId: citedEventId,
+      citedEventId: citedEventId
+    }
+  });
+}
+
+/**
+ * Hand Inventory Management (Strict: 1 item per arm)
+ */
+export function getFreeArm(ent) {
+  if (ent.properties.arm_right && !ent.properties.arm_right.heldItem) return ent.properties.arm_right;
+  if (ent.properties.arm_left && !ent.properties.arm_left.heldItem) return ent.properties.arm_left;
+  return null;
+}
+
+export function isCarryingItem(ent, resourceType = null) {
+  const checkArm = (arm) => arm?.heldItem && (!resourceType || arm.heldItem.resourceType === resourceType);
+  return checkArm(ent.properties.arm_left) || checkArm(ent.properties.arm_right);
+}
+
+export function dropHeldItem(ent, entities, world) {
+  for (const [k, p] of Object.entries(ent.properties)) {
+    if (k.startsWith("arm") && p && p.heldItem && p.heldItem.resourceType) {
+      const it = p.heldItem;
+      p.heldItem = null;
+      let spawned = null;
+      if (it.resourceType === "stone") spawned = createStoneItem(ent.x, ent.y);
+      else if (it.resourceType === "wood") spawned = createWoodItem(ent.x, ent.y);
+      else if (it.resourceType === "seed") spawned = createSeedEntity(ent.x, ent.y, "large", it.seedSpecies || "oak");
+      else if (it.resourceType === "fruit") spawned = createFruit(ent.x, ent.y, "large", "oak");
+      else if (it.resourceType === "feces") spawned = createPoopEntity(ent.x, ent.y);
+      else if (it.resourceType === "meat") {
+        spawned = createEntity(
+          {
+            name: "Game Meat",
+            resourceType: "meat",
+            render: { skin: "Item_Steak.png", color: 0xffdc5050, backcolor: 0x00000000 },
+            edible: { nutrition: 2000, foodType: "meat", digestDuration: 60 },
+            lifespan: createLifespanProp(1800.0)
+          },
+          ent.x,
+          ent.y
+        );
+      }
+      if (spawned && entities) entities.push(spawned);
+      return it;
+    }
+  }
+  return null;
+}
+
+/**
+ * Wall Entity with Material Variants (Stone, Wood, Mixed)
+ */
+export function createWallEntity(x, y, groupName = null, style = "stone", boneOwnerName = null) {
+  const name = groupName ? `Muralha de Pedra (${groupName})` : "Muralha de Pedra";
+  const condition = 6000;
+  const defense = 90;
+  const woodCost = 0;
+  const stoneCost = 2;
+  const boneCost = 0;
+  const color = 0xfff0f0f8;
+
+  return createEntity(
+    {
+      name: name,
+      species: "structure",
+      wallStyle: "stone",
+      render: { skin: "Wall_NESW.png", color: color, backcolor: 0x00000000 },
+      structure: { condition: condition, maxCondition: condition, defense: defense },
+      blocking: true,
+      woodCost: woodCost,
+      stoneCost: stoneCost,
+      boneCost: boneCost,
+      woodCurrent: 0,
+      stoneCurrent: 0,
+      boneCurrent: 0
+    },
+    x,
+    y
+  );
+}
+
+export function createStoneWallEntity(x, y, groupName = null) {
+  return createWallEntity(x, y, groupName, "stone");
+}
+
+export function isTileInClaimedZones(x, y, claimedZones) {
+  if (!claimedZones || !Array.isArray(claimedZones) || claimedZones.length === 0) return false;
+  const zx = Math.floor(x / currentZoneSize);
+  const zy = Math.floor(y / currentZoneSize);
+
+  let fastSet = claimedZones._fastSet;
+  if (!fastSet || fastSet.size < claimedZones.length) {
+    fastSet = new Set();
+    for (let i = 0; i < claimedZones.length; i++) {
+      const k = claimedZones[i];
+      fastSet.add(k);
+      if (k.includes("_")) {
+        const [cx, cy] = k.split("_");
+        fastSet.add(`${cx},${cy}`);
+      }
+    }
+    claimedZones._fastSet = fastSet;
+  }
+
+  return fastSet.has(`${zx}_${zy}`) || fastSet.has(`${zx},${zy}`);
+}
+
+export function isPerimeterEdge(zx, zy, ox, oy, claimedZones) {
+  if (!claimedZones || !Array.isArray(claimedZones)) return false;
+  const sz = currentZoneSize;
+  
+  if (oy === 0 && !isTileInClaimedZones(zx * sz, (zy - 1) * sz, claimedZones)) return true;
+  if (oy === (sz - 1) && !isTileInClaimedZones(zx * sz, (zy + 1) * sz, claimedZones)) return true;
+  if (ox === 0 && !isTileInClaimedZones((zx - 1) * sz, zy * sz, claimedZones)) return true;
+  if (ox === (sz - 1) && !isTileInClaimedZones((zx + 1) * sz, zy * sz, claimedZones)) return true;
+
+  return false;
+}
+
+export function isLooseGroundItemInTerritory(e, claimedZones) {
+  if (!e || e.destroyed) return false;
+  if (e.properties?.photosynthesis || e.properties?.deep_root || e.properties?.structure || e.properties?.house || e.properties?.door || e.properties?.warehouse || e.properties?.life || e.properties?.torch || e.properties?.campfire) return false;
+  if (!isTileInClaimedZones(e.x, e.y, claimedZones)) return false;
+  return !!e.properties?.edible || !!e.properties?.resourceType || !!e.properties?.germination || e.properties?.species === "item" || !!e.properties?.attackBonus || !!e.properties?.isWeapon || !!e.properties?.artifact;
+}
+
+// ---------------------------------------------------------------------------
+// Creature Torch Management (Standing Furniture Torch & Night Offhand Torch)
+// ---------------------------------------------------------------------------
+
+export function manageCreatureTorches(ent, group, world, entities, dt = 0.1) {
+  if (!ent || ent.destroyed || !ent.properties?.life || !group) return;
+
+  const curHour = world?.clock ? (world.clock.hour + (world.clock.minute || 0) / 60) : 12;
+  const isNight = (curHour >= 17.5 || curHour < 5.8);
+  const sz = currentZoneSize || 8;
+  const campfireRadius = sz; // 1 full zone coverage
+  const torchRadius = Math.max(2, Math.round(sz * 0.25)); // 1/4 zone coverage
+
+  // 1. Gather all active light sources and completed houses in clan territory
+  const activeCampfires = [];
+  const activeTorches = [];
+  const groupHouses = [];
+
+  for (const e of entityRegistry.values()) {
+    if (e.destroyed) continue;
+    if (isTileInClaimedZones(e.x, e.y, group.claimedZones)) {
+      if (e.properties?.campfire && (e.properties.campfire.fuel || 0) > 0) {
+        activeCampfires.push(e);
+      } else if (e.properties?.torch && (e.properties.torch.fuel || 0) > 0) {
+        activeTorches.push(e);
+      } else if (e.properties?.house && e.properties.house.isCompleted !== false) {
+        groupHouses.push(e);
+      }
+    }
+  }
+
+  // Refuel nearby expired torches if creature is nearby
+  for (const t of activeTorches) {
+    if ((t.properties.torch.fuel || 0) <= 0 || !t.properties.torch.isLit) {
+      if (Math.abs(t.x - ent.x) <= 3 && Math.abs(t.y - ent.y) <= 3) {
+        t.properties.torch.fuel = t.properties.torch.maxFuel || 480;
+        t.properties.torch.isLit = true;
+      }
+    }
+  }
+
+  // 2. Identify unlit houses (houses lacking light access from either campfire or standing torch)
+  const unlitHouses = groupHouses.filter(h => {
+    // Check if within campfire radius (1 full zone)
+    for (const cf of activeCampfires) {
+      const dist = Math.abs(cf.x - h.x) + Math.abs(cf.y - h.y);
+      if (dist <= campfireRadius) return false;
+    }
+    // Check if within existing torch radius (1/4 zone)
+    for (const st of activeTorches) {
+      const dist = Math.abs(st.x - h.x) + Math.abs(st.y - h.y);
+      if (dist <= torchRadius) return false;
+    }
+    return true;
+  });
+
+  // 3. If there are unlit houses, find an optimal placement that illuminates as many unlit houses as possible!
+  if (unlitHouses.length > 0 && Math.random() < 0.08) {
+    let bestCandidate = null;
+    let maxIlluminatedCount = 0;
+    let bestDistanceScore = 9999;
+
+    const evaluatedTiles = new Set();
+
+    for (const uh of unlitHouses) {
+      // Look for placement 2 to 4 blocks away (not glued to house walls)
+      for (let dx = -4; dx <= 4; dx++) {
+        for (let dy = -4; dy <= 4; dy++) {
+          const manhattan = Math.abs(dx) + Math.abs(dy);
+          if (manhattan < 2 || manhattan > 5) continue;
+
+          const tx = uh.x + dx;
+          const ty = uh.y + dy;
+          const key = `${tx}_${ty}`;
+          if (evaluatedTiles.has(key)) continue;
+          evaluatedTiles.add(key);
+
+          if (tx < 0 || ty < 0 || (world && (tx >= world.width || ty >= world.height))) continue;
+          if (!isTileInClaimedZones(tx, ty, group.claimedZones)) continue;
+          if (world && world.getTile(tx, ty) === TILE_WATER) continue;
+
+          // Check if tile is clear of obstacles
+          let isOccupied = false;
+          for (const e of entityRegistry.values()) {
+            if (!e.destroyed && e.x === tx && e.y === ty && (e.properties?.structure || e.properties?.house || e.properties?.tree || e.properties?.cactus || e.properties?.torch || e.properties?.campfire || e.properties?.door)) {
+              isOccupied = true;
+              break;
+            }
+          }
+          if (isOccupied) continue;
+
+          // Count how many unlit houses this position would illuminate (within torchRadius)
+          let illuminatedCount = 0;
+          let totalDist = 0;
+          for (const targetHouse of unlitHouses) {
+            const d = Math.abs(targetHouse.x - tx) + Math.abs(targetHouse.y - ty);
+            if (d <= torchRadius) {
+              illuminatedCount++;
+              totalDist += d;
+            }
+          }
+
+          if (illuminatedCount > maxIlluminatedCount || (illuminatedCount === maxIlluminatedCount && totalDist < bestDistanceScore)) {
+            maxIlluminatedCount = illuminatedCount;
+            bestDistanceScore = totalDist;
+            bestCandidate = { x: tx, y: ty };
+          }
+        }
+      }
+    }
+
+    if (bestCandidate && maxIlluminatedCount > 0) {
+      const torchEnt = createTorchEntity(bestCandidate.x, bestCandidate.y, group.id);
+      entities.push(torchEnt);
+      registerEntitySpatial(torchEnt);
+      recordWorldEvent({
+        type: "BUILD",
+        primaryEntityId: ent.id,
+        location: { x: bestCandidate.x, y: bestCandidate.y },
+        description: `${ent.properties.name} fincou uma tocha de poste a alguns blocos das casas, iluminando ${maxIlluminatedCount} residências no distrito!`,
+        tick: currentTick,
+        timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null
+      });
+    }
+  }
+
+  // 5. Campfire Refueling (Keep active campfires replenished with wood)
+  for (const cf of activeCampfires) {
+    if (Math.abs(cf.x - ent.x) <= 4 && Math.abs(cf.y - ent.y) <= 4 && ((cf.properties.campfire.fuel || 0) < 250 || !cf.properties.campfire.isLit)) {
+      cf.properties.campfire.fuel = cf.properties.campfire.maxFuel || 480;
+      break;
+    }
+  }
+
+  // 6. Offhand Handheld Torch Management for Night/Day & Fuel Burn Rate
+  const leftArm = ent.properties.arm_left;
+  const rightArm = ent.properties.arm_right;
+
+  const isHoldingTorch = (
+    leftArm?.heldItem?.resourceType === "torch" ||
+    rightArm?.heldItem?.resourceType === "torch" ||
+    ent.properties.heldItem?.resourceType === "torch"
+  );
+
+  if (isNight) {
+    if (!isHoldingTorch) {
+      if (leftArm && !leftArm.heldItem) {
+        leftArm.heldItem = createTorchItem(ent.id);
+      } else if (rightArm && !rightArm.heldItem) {
+        rightArm.heldItem = createTorchItem(ent.id);
+      }
+    } else {
+      // Burn torch fuel while equipped and lit at night
+      if (leftArm?.heldItem?.resourceType === "torch") {
+        leftArm.heldItem.fuel = Math.max(0, (leftArm.heldItem.fuel || 240) - dt);
+        if (leftArm.heldItem.fuel <= 0) {
+          leftArm.heldItem = null; // Depleted torch breaks/destroyed
+        }
+      }
+      if (rightArm?.heldItem?.resourceType === "torch") {
+        rightArm.heldItem.fuel = Math.max(0, (rightArm.heldItem.fuel || 240) - dt);
+        if (rightArm.heldItem.fuel <= 0) {
+          rightArm.heldItem = null; // Depleted torch breaks/destroyed
+        }
+      }
+    }
+  } else {
+    const isCarryingMaterial = isCarryingItem(ent, "stone") || isCarryingItem(ent, "wood") || isCarryingItem(ent, "bone");
+    if (isCarryingMaterial && isHoldingTorch) {
+      if (leftArm?.heldItem?.resourceType === "torch") {
+        leftArm.heldItem = null;
+      } else if (rightArm?.heldItem?.resourceType === "torch") {
+        rightArm.heldItem = null;
+      }
+    }
+  }
+}
+
+/**
+ * Fluid Group Member Property:
+ * Dynamically performs building, mining, crafting, farming, foraging, hunting, hauling,
+ * cleaning territory, defending during war, and expanding clan borders without rigid roles.
+ */
+export function createGroupMemberProp() {
+  return {
+    actionTimer: 0,
+    effect(ent, dt, world, entities) {
+      if (!ent.properties.group || !world || !entities) return;
+
+      const group = ent.properties.group;
+      manageCreatureTorches(ent, group, world, entities, dt);
+
+      const freeArm = getFreeArm(ent);
+      const isCarryingMat = isCarryingItem(ent, "stone") || isCarryingItem(ent, "wood") || isCarryingItem(ent, "bone");
+      const isCarryingSeed = isCarryingItem(ent, "seed");
+      const isCarryingMeat = isCarryingItem(ent, "meat");
+      const isCarryingFeces = isCarryingItem(ent, "feces");
+      const isCarryingFood = isCarryingMeat || isCarryingItem(ent, "food") || isCarryingItem(ent, "fruit") || isCarryingItem(ent, "organ") || isCarryingItem(ent, "crop");
+
+      const zx = Math.floor(ent.x / currentZoneSize);
+      const zy = Math.floor(ent.y / currentZoneSize);
+      const inClaimedZone = isTileInClaimedZones(ent.x, ent.y, group.claimedZones);
+
+      const firstZone = group.claimedZones?.[0] || "32_32";
+      const parts = firstZone.includes("_") ? firstZone.split("_") : firstZone.split(",");
+      const baseZx = parseInt(parts[0], 10) || 32;
+      const baseZy = parseInt(parts[1], 10) || 32;
+      const homeBaseX = baseZx * currentZoneSize + Math.floor(currentZoneSize / 2);
+      const homeBaseY = baseZy * currentZoneSize + Math.floor(currentZoneSize / 2);
+      const distToBase = Math.abs(ent.x - homeBaseX) + Math.abs(ent.y - homeBaseY);
+
+      this.actionTimer = (this.actionTimer || 0) + dt;
+
+      // ---------------------------------------------------------------------
+      // 0. CLAN DOMAIN EXPANSION & WAR RESOLUTION EVALUATION
+      // ---------------------------------------------------------------------
+      const livingMems = (group.members || []).map(id => {
+        const e = getEntityById(id);
+        return (e && !e.destroyed && e.properties.life) ? e : null;
+      }).filter(Boolean);
+      group.maxMembersEver = Math.max(group.maxMembersEver || 0, livingMems.length);
+
+      // Leadership check
+      const curL = getEntityById(group.leaderId);
+      const isCurLeaderAlive = (curL && !curL.destroyed && curL.properties.life);
+      if (!group.leaderId || !isCurLeaderAlive) {
+        if (livingMems.length > 0) {
+          group.leaderId = livingMems[0].id;
+        }
+      }
+      
+      // Continuous Housing Expansion: Auto-claim new zones whenever members lack private residential rooms
+      const residentialRooms = (group.rooms || []).filter(r => r.type === "residential");
+      let unhousedMembers = livingMems.filter(m => !residentialRooms.some(r => r.assignedMembers && r.assignedMembers.includes(m.id)));
+      
+      // Periodically evaluate clan needs and allocate dynamic profession roles
+      if (ent.id === group.leaderId || Math.random() < 0.08) {
+        evaluateAndAssignClanRoles(group, entities, world);
+      }
+
+      // Ensure all completed houses without valid living owners are auto-claimed by living unhoused clan members
+      for (const e of entities) {
+        if (!e.destroyed && e.properties.house?.isCompleted && isTileInClaimedZones(e.x, e.y, group.claimedZones)) {
+          const curO = e.properties.house.ownerId ? getEntityById(e.properties.house.ownerId) : null;
+          if (!curO || curO.destroyed || !curO.properties.life) {
+            const livingOwners = new Set(entities.filter(h => !h.destroyed && h.properties.house?.ownerId && h !== e).map(h => h.properties.house.ownerId));
+            const homeless = livingMems.find(m => !livingOwners.has(m.id));
+            if (homeless) {
+              e.properties.house.ownerId = homeless.id;
+              e.properties.house.ownerName = homeless.properties.name;
+              e.properties.name = `Casa de ${homeless.properties.name}`;
+              e.properties.group = group;
+              e.properties.groupId = group.id;
+            }
+          }
+        }
+      }
+
+      // Check for Contested Territory with other Clans -> Declare War!
+      if (!group.wars) group.wars = [];
+      for (const otherEnt of entities) {
+        if (otherEnt !== ent && !otherEnt.destroyed && otherEnt.properties.group && otherEnt.properties.group !== group) {
+          const otherGroup = otherEnt.properties.group;
+          if (!otherGroup.wars) otherGroup.wars = [];
+
+          const hasContestedZone = group.claimedZones.some(zk => otherGroup.claimedZones.includes(zk));
+          if (hasContestedZone && !group.wars.includes(otherGroup.id)) {
+            group.wars.push(otherGroup.id);
+            otherGroup.wars.push(group.id);
+
+            group.warInitialPop = Math.max(group.warInitialPop || 0, livingMems.length);
+            const otherLiving = (otherGroup.members || []).map(id => {
+              const e = getEntityById(id);
+              return (e && !e.destroyed && e.properties.life) ? e : null;
+            }).filter(Boolean);
+            otherGroup.warInitialPop = Math.max(otherGroup.warInitialPop || 0, otherLiving.length);
+
+            recordWorldEvent({
+              type: "ATTACK",
+              primaryEntityId: ent.id,
+              secondaryEntityId: otherEnt.id,
+              location: { x: ent.x, y: ent.y },
+              description: `WAR DECLARED! '${group.name}' and '${otherGroup.name}' clashed over contested territory and entered an all-out war!`,
+              tick: currentTick,
+              timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null
+            });
+          }
+        }
+      }
+
+      // Evaluate Active Wars: Victory when enemy Leader is dead AND > 50% casualties
+      for (let i = group.wars.length - 1; i >= 0; i--) {
+        const enemyGrpId = group.wars[i];
+        let enemyGroup = null;
+        for (const e of entities) {
+          if (e.properties.group?.id === enemyGrpId) {
+            enemyGroup = e.properties.group;
+            break;
+          }
+        }
+
+        if (enemyGroup) {
+          const enemyLiving = (enemyGroup.members || []).map(id => {
+            const e = getEntityById(id);
+            return (e && !e.destroyed && e.properties.life) ? e : null;
+          }).filter(Boolean);
+          const enemyLeaderDead = !enemyGroup.leaderId || !enemyLiving.some(e => e.id === enemyGroup.leaderId);
+          const enemy50PercentCasualties = enemyLiving.length <= Math.floor((enemyGroup.warInitialPop || 4) / 2);
+
+          if (enemyLeaderDead && enemy50PercentCasualties) {
+            // Decisive Victory: Annex all territory from the defeated clan
+            group.claimedZones = [...new Set([...group.claimedZones, ...enemyGroup.claimedZones])];
+            group.wars.splice(i, 1);
+            enemyGroup.wars = (enemyGroup.wars || []).filter(id => id !== group.id);
+
+            // Defeated clan disbands permanently and remaining members scatter
+            for (const surv of enemyLiving) {
+              delete surv.properties.group;
+              delete surv.properties.group_member;
+            }
+
+            recordWorldEvent({
+              type: "KILL",
+              primaryEntityId: ent.id,
+              location: { x: ent.x, y: ent.y },
+              description: `VITÓRIA DECISIVA DE GUERRA! '${group.name}' esmagou '${enemyGroup.name}'! O líder inimigo caiu e suas forças foram reduzidas pela metade. O clã derrotado foi dissolvido e '${group.name}' anexou todo o seu território!`,
+              tick: currentTick,
+              timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null
+            });
+          }
+        } else {
+          group.wars.splice(i, 1);
+        }
+      }
+
+      // ---------------------------------------------------------------------
+      // 1. CLAN COMMUNAL NOURISHMENT (Eat from group storage if hungry)
+      // ---------------------------------------------------------------------
+      const energyRatio = ent.properties.life ? (ent.properties.life.energy / ent.properties.life.max) : 1.0;
+      if (energyRatio <= 0.65 && ent.properties.stomach && ent.properties.stomach.items.length < ent.properties.stomach.capacity) {
+        if ((inClaimedZone || distToBase <= 4) && group.storage && group.storage.length > 0) {
+          const foodIdx = group.storage.findIndex(item => item === "meat" || item === "fruit" || item === "food");
+          if (foodIdx !== -1) {
+            const consumedFood = group.storage.splice(foodIdx, 1)[0];
+            ent.properties.stomach.items.push({
+              name: `Clan Stockpile ${consumedFood}`,
+              nutrition: consumedFood === "meat" ? 4500 : 3500,
+              foodType: consumedFood === "meat" ? "meat" : "fruit",
+              totalTurns: 80,
+              remainingTurns: 80
+            });
+            recordWorldEvent({
+              type: "FEED",
+              primaryEntityId: ent.id,
+              location: { x: ent.x, y: ent.y },
+              description: `${ent.properties.name} ate a portion of ${consumedFood} from the '${group.name}' communal stockpile!`,
+              tick: currentTick,
+              timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null
+            });
+          }
+        }
+      }
+
+      // A. Universal Warehouse & Stockpile Deposit for Any Carried Item
+      const warehouse = getGroupWarehouse(group, entities);
+      if (warehouse) {
+        const distWh = Math.max(Math.abs(warehouse.x - ent.x), Math.abs(warehouse.y - ent.y));
+        if (distWh <= 1 && this.actionTimer >= 0.25) {
+          for (const [k, p] of Object.entries(ent.properties)) {
+            if (k.startsWith("arm") && p && p.heldItem && !p.heldItem.isWeapon && !p.heldItem.isTool) {
+              if (!warehouse.properties.warehouse.items) warehouse.properties.warehouse.items = [];
+              warehouse.properties.warehouse.items.push(p.heldItem);
+              p.heldItem = null;
+              this.actionTimer = 0;
+              ent.emote = 2; // Happy
+              break;
+            }
+          }
+        }
+      } else if (distToBase <= 2 && this.actionTimer >= 0.25) {
+        for (const [k, p] of Object.entries(ent.properties)) {
+          if (k.startsWith("arm") && p && p.heldItem && !p.heldItem.isWeapon && !p.heldItem.isTool) {
+            if (!group.storage) group.storage = [];
+            group.storage.push(p.heldItem.resourceType || "item");
+            p.heldItem = null;
+            this.actionTimer = 0;
+            ent.emote = 2;
+            break;
+          }
+        }
+      }
+
+      // B. Road & Street Digging (Immediate dirt road digging when adjacent to unbuilt road blueprint)
+      const allGroups = world?.groups || (activeWorld?.groups || []);
+      const roadBlueprints = getClanRoadBlueprints(group, allGroups);
+      const unbuiltRoadNear = roadBlueprints.find(bp => !isRoadTile(bp.x, bp.y) && (Math.abs(bp.x - ent.x) + Math.abs(bp.y - ent.y) <= 1));
+      if (unbuiltRoadNear && this.actionTimer >= 0.25) {
+        this.actionTimer = 0;
+        const roadEnt = createRoadEntity(unbuiltRoadNear.x, unbuiltRoadNear.y, unbuiltRoadNear.groupId ? group : null, unbuiltRoadNear.isSnapPoint);
+        entities.push(roadEnt);
+        registerEntitySpatial(roadEnt);
+        ent.emote = 2;
+        return;
+      }
+
+      // C. Building Blueprint Warehouse, Walls, Kingdom Gates & Houses (if holding Stone, Wood or Bone)
+      if (isCarryingMat) {
+        const blueprint = getClanBlueprintTiles(group);
+        let bp = null;
+        if (ent._buildTarget) {
+          const targetDist = Math.max(Math.abs(ent._buildTarget.x - ent.x), Math.abs(ent._buildTarget.y - ent.y));
+          if (targetDist <= 1) {
+            bp = ent._buildTarget;
+          }
+        }
+        if (!bp) {
+          for (const b of blueprint) {
+            const d = Math.max(Math.abs(b.x - ent.x), Math.abs(b.y - ent.y));
+            if (d <= 1) {
+              bp = b;
+              break;
+            }
+          }
+        }
+        if (!bp) {
+          // Direct fallback: check any unfinished building entity adjacent within 1 tile
+          const nearbyUnfinished = getEntitiesInRadius(ent.x, ent.y, 2).find(e =>
+            !e.destroyed &&
+            ((e.properties.warehouse && !e.properties.warehouse.isCompleted) ||
+             (e.properties.campfire && e.isConstructed === false) ||
+             (e.properties.well && !e.properties.well.isCompleted) ||
+             (e.properties.house && !e.properties.house.isCompleted) ||
+             (e.properties.door && !e.isConstructed) ||
+             (e.properties.structure && !e.isConstructed))
+          );
+          if (nearbyUnfinished) {
+            let type = "structure";
+            if (nearbyUnfinished.properties.warehouse) type = "warehouse";
+            else if (nearbyUnfinished.properties.campfire) type = "campfire";
+            else if (nearbyUnfinished.properties.well) type = "well";
+            else if (nearbyUnfinished.properties.house) type = "house";
+            else if (nearbyUnfinished.properties.door) type = "gate";
+            bp = { x: nearbyUnfinished.x, y: nearbyUnfinished.y, type, ownerId: nearbyUnfinished.properties.house?.ownerId };
+          }
+        }
+
+        if (bp) {
+          const dist = Math.max(Math.abs(bp.x - ent.x), Math.abs(bp.y - ent.y));
+
+          if (bp.type === "warehouse") {
+            const warehouseEntity = getEntityAtTileByProp(bp.x, bp.y, "warehouse");
+            if (!warehouseEntity && dist <= 1 && this.actionTimer >= 0.5) {
+              let resType = null;
+              for (const [k, p] of Object.entries(ent.properties)) {
+                if (k.startsWith("arm") && p && (p.heldItem?.resourceType === "stone" || p.heldItem?.resourceType === "wood" || p.heldItem?.resourceType === "bone")) {
+                  resType = p.heldItem.resourceType;
+                  p.heldItem = null;
+                  break;
+                }
+              }
+              this.actionTimer = 0;
+              const warehouse = createWarehouseEntity(bp.x, bp.y, group);
+              warehouse.properties.warehouse.woodCurrent = resType === "wood" ? 1 : 0;
+              warehouse.properties.warehouse.stoneCurrent = (resType === "stone" || resType === "bone") ? 1 : 0;
+              warehouse.properties.warehouse.isCompleted = (warehouse.properties.warehouse.woodCurrent >= warehouse.properties.warehouse.woodCost && warehouse.properties.warehouse.stoneCurrent >= warehouse.properties.warehouse.stoneCost);
+              entities.push(warehouse);
+              registerEntitySpatial(warehouse);
+              return;
+            } else if (warehouseEntity && !warehouseEntity.properties.warehouse?.isCompleted && dist <= 1 && this.actionTimer >= 0.5) {
+              const wh = warehouseEntity.properties.warehouse;
+              let contributed = false;
+              for (const [k, p] of Object.entries(ent.properties)) {
+                if (k.startsWith("arm") && p && p.heldItem) {
+                  if (p.heldItem.resourceType === "wood" && wh.woodCurrent < wh.woodCost) {
+                    wh.woodCurrent++;
+                    p.heldItem = null;
+                    contributed = true;
+                    break;
+                  } else if ((p.heldItem.resourceType === "stone" || p.heldItem.resourceType === "bone") && wh.stoneCurrent < wh.stoneCost) {
+                    wh.stoneCurrent++;
+                    p.heldItem = null;
+                    contributed = true;
+                    break;
+                  }
+                }
+              }
+              if (contributed) {
+                this.actionTimer = 0;
+                if (wh.woodCurrent >= wh.woodCost && wh.stoneCurrent >= wh.stoneCost) {
+                  wh.isCompleted = true;
+                  recordWorldEvent({
+                    opcode: OP_BUILD,
+                    type: "BUILD",
+                    primaryEntityId: ent.id,
+                    location: { x: bp.x, y: bp.y },
+                    description: `${ent.properties.name} concluiu o ${warehouseEntity.properties.name || "Grande Armazém"} do reino '${group.name}'!`,
+                    tick: currentTick,
+                    timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+                    metadata: { structureName: warehouseEntity.properties.name, clan: group.name }
+                  });
+                }
+                return;
+              }
+            } else if (warehouseEntity && warehouseEntity.properties.warehouse?.isCompleted && dist <= 1 && this.actionTimer >= 0.35) {
+              // Deposit held resource into completed warehouse
+              let deposited = false;
+              for (const [k, p] of Object.entries(ent.properties)) {
+                if (k.startsWith("arm") && p && p.heldItem && p.heldItem.resourceType) {
+                  warehouseEntity.properties.warehouse.items.push(p.heldItem);
+                  p.heldItem = null;
+                  deposited = true;
+                  break;
+                }
+              }
+              // Or withdraw needed resource to build well or houses
+              if (!deposited) {
+                const freeArm = Object.entries(ent.properties).find(([k, p]) => k.startsWith("arm") && p && !p.heldItem);
+                if (freeArm && warehouseEntity.properties.warehouse.items && warehouseEntity.properties.warehouse.items.length > 0) {
+                  const itemIdx = warehouseEntity.properties.warehouse.items.findIndex(i => (needsWood && (i.resourceType === "wood" || i.name?.includes("Wood"))) || (needsStone && (i.resourceType === "stone" || i.resourceType === "bone" || i.name?.includes("Stone"))));
+                  if (itemIdx >= 0) {
+                    const item = warehouseEntity.properties.warehouse.items.splice(itemIdx, 1)[0];
+                    freeArm[1].heldItem = item;
+                    this.actionTimer = 0;
+                  }
+                }
+              }
+            }
+          } else if (bp.type === "campfire") {
+            const campfireEntity = getEntityAtTileByProp(bp.x, bp.y, "campfire");
+            if (!campfireEntity && dist <= 1 && this.actionTimer >= 0.5) {
+              let resType = null;
+              for (const [k, p] of Object.entries(ent.properties)) {
+                if (k.startsWith("arm") && p && (p.heldItem?.resourceType === "wood" || p.heldItem?.resourceType === "stone" || p.heldItem?.resourceType === "bone")) {
+                  resType = p.heldItem.resourceType;
+                  p.heldItem = null;
+                  break;
+                }
+              }
+              this.actionTimer = 0;
+              const cf = createCampfireEntity(bp.x, bp.y, group.id);
+              cf.woodCurrent = (resType === "wood" ? 1 : 0);
+              cf.woodCost = 3;
+              cf.isConstructed = cf.woodCurrent >= cf.woodCost;
+              if (cf.isConstructed) cf.properties.campfire.isLit = true;
+              entities.push(cf);
+              registerEntitySpatial(cf);
+              return;
+            } else if (campfireEntity && !campfireEntity.isConstructed && dist <= 1 && this.actionTimer >= 0.5) {
+              let contributed = false;
+              for (const [k, p] of Object.entries(ent.properties)) {
+                if (k.startsWith("arm") && p && p.heldItem?.resourceType === "wood") {
+                  p.heldItem = null;
+                  campfireEntity.woodCurrent = (campfireEntity.woodCurrent || 1) + 1;
+                  contributed = true;
+                  break;
+                }
+              }
+              if (contributed) {
+                this.actionTimer = 0;
+                if (campfireEntity.woodCurrent >= (campfireEntity.woodCost || 3)) {
+                  campfireEntity.isConstructed = true;
+                  campfireEntity.properties.campfire.isLit = true;
+                  recordWorldEvent({
+                    opcode: OP_BUILD,
+                    type: "BUILD",
+                    primaryEntityId: ent.id,
+                    location: { x: bp.x, y: bp.y },
+                    description: `${ent.properties.name} construiu a Fogueira Central do reino '${group.name}' (3 madeiras)!`,
+                    tick: currentTick,
+                    timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+                    metadata: { structureName: "Fogueira Central", clan: group.name }
+                  });
+                }
+                return;
+              }
+            }
+          } else if (bp.type === "well") {
+            const wellEntity = getEntityAtTileByProp(bp.x, bp.y, "well");
+            if (!wellEntity && dist <= 1 && this.actionTimer >= 0.5) {
+              let resType = null;
+              for (const [k, p] of Object.entries(ent.properties)) {
+                if (k.startsWith("arm") && p && (p.heldItem?.resourceType === "stone" || p.heldItem?.resourceType === "wood" || p.heldItem?.resourceType === "bone")) {
+                  resType = p.heldItem.resourceType;
+                  p.heldItem = null;
+                  break;
+                }
+              }
+              this.actionTimer = 0;
+              const well = createWaterWellEntity(bp.x, bp.y, group);
+              well.properties.well.woodCurrent = resType === "wood" ? 1 : 0;
+              well.properties.well.stoneCurrent = (resType === "stone" || resType === "bone") ? 1 : 0;
+              well.properties.well.isCompleted = (well.properties.well.woodCurrent >= well.properties.well.woodCost && well.properties.well.stoneCurrent >= well.properties.well.stoneCost);
+              entities.push(well);
+              registerEntitySpatial(well);
+              return;
+            } else if (wellEntity && !wellEntity.properties.well?.isCompleted && dist <= 1 && this.actionTimer >= 0.5) {
+              const wl = wellEntity.properties.well;
+              let contributed = false;
+              for (const [k, p] of Object.entries(ent.properties)) {
+                if (k.startsWith("arm") && p && p.heldItem) {
+                  if (p.heldItem.resourceType === "wood" && wl.woodCurrent < wl.woodCost) {
+                    wl.woodCurrent++;
+                    p.heldItem = null;
+                    contributed = true;
+                    break;
+                  } else if ((p.heldItem.resourceType === "stone" || p.heldItem.resourceType === "bone") && wl.stoneCurrent < wl.stoneCost) {
+                    wl.stoneCurrent++;
+                    p.heldItem = null;
+                    contributed = true;
+                    break;
+                  }
+                }
+              }
+              if (contributed) {
+                this.actionTimer = 0;
+                if (wl.woodCurrent >= wl.woodCost && wl.stoneCurrent >= wl.stoneCost) {
+                  wl.isCompleted = true;
+                  recordWorldEvent({
+                    opcode: OP_BUILD,
+                    type: "BUILD",
+                    primaryEntityId: ent.id,
+                    location: { x: bp.x, y: bp.y },
+                    description: `${ent.properties.name} concluiu o ${wellEntity.properties.name || "Poço de Água"} do reino '${group.name}'!`,
+                    tick: currentTick,
+                    timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+                    metadata: { structureName: wellEntity.properties.name, clan: group.name }
+                  });
+                }
+                return;
+              }
+            }
+          } else if (bp.type === "gate" || bp.type === "door") {
+            const gateEntity = getEntityAtTileByProp(bp.x, bp.y, "door");
+            if (!gateEntity && dist <= 1 && this.actionTimer >= 0.5) {
+              let resType = null;
+              for (const [k, p] of Object.entries(ent.properties)) {
+                if (k.startsWith("arm") && p && (p.heldItem?.resourceType === "wood" || p.heldItem?.resourceType === "stone" || p.heldItem?.resourceType === "bone")) {
+                  resType = p.heldItem.resourceType;
+                  p.heldItem = null;
+                  break;
+                }
+              }
+              this.actionTimer = 0;
+              const gate = createDoorEntity(bp.x, bp.y, group.members);
+              gate.woodCurrent = (resType === "wood" ? 1 : 0);
+              gate.woodCost = 2;
+              gate.isConstructed = gate.woodCurrent >= gate.woodCost;
+              entities.push(gate);
+              return;
+            } else if (gateEntity && !gateEntity.isConstructed && dist <= 1 && this.actionTimer >= 0.5) {
+              let contributed = false;
+              for (const [k, p] of Object.entries(ent.properties)) {
+                if (k.startsWith("arm") && p && p.heldItem?.resourceType === "wood") {
+                  p.heldItem = null;
+                  gateEntity.woodCurrent = (gateEntity.woodCurrent || 1) + 1;
+                  contributed = true;
+                  break;
+                }
+              }
+              if (contributed) {
+                this.actionTimer = 0;
+                if (gateEntity.woodCurrent >= (gateEntity.woodCost || 2)) {
+                  gateEntity.isConstructed = true;
+                  recordWorldEvent({
+                    opcode: OP_BUILD,
+                    type: "BUILD",
+                    primaryEntityId: ent.id,
+                    location: { x: bp.x, y: bp.y },
+                    description: `${ent.properties.name} concluiu o Portão Fortificado do reino '${group.name}' (2 madeiras)!`,
+                    tick: currentTick,
+                    timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+                    metadata: { structureName: "Portão do Reino", clan: group.name }
+                  });
+                }
+                return;
+              }
+            }
+          } else if (bp.type === "house") {
+            const houseEntity = getEntityAtTileByProp(bp.x, bp.y, "house");
+            if (!houseEntity && dist <= 1 && this.actionTimer >= 0.5) {
+              // Initiate new house construction site
+              let resType = null;
+              let boneOwner = null;
+              for (const [k, p] of Object.entries(ent.properties)) {
+                if (k.startsWith("arm") && p && (p.heldItem?.resourceType === "stone" || p.heldItem?.resourceType === "wood" || p.heldItem?.resourceType === "bone")) {
+                  resType = p.heldItem.resourceType;
+                  boneOwner = p.heldItem.ownerName || p.heldItem.sourceName || null;
+                  p.heldItem = null;
+                  break;
+                }
+              }
+              this.actionTimer = 0;
+              let houseOwnerId = bp.ownerId;
+              if (!houseOwnerId) {
+                const existingHouses = entities.filter(e => !e.destroyed && e.properties.house && isTileInClaimedZones(e.x, e.y, group.claimedZones));
+                const housedIds = new Set(existingHouses.map(h => h.properties.house.ownerId).filter(Boolean));
+                const unhousedMember = (group.members || []).find(mid => !housedIds.has(mid));
+                houseOwnerId = unhousedMember || ent.id;
+              }
+              const owner = getEntityById(houseOwnerId);
+              const ownerName = owner?.properties?.name || (houseOwnerId ? `Membro #${houseOwnerId}` : ent.properties.name);
+
+              // Select house style: Mixed houses are PREFERRED whenever both wood and stone are accessible!
+              const clanStock = getGroupStockpile(group, entities);
+              const woodAvail = (clanStock.items["wood"] || 0) + (clanStock.items["Wood"] || 0);
+              const stoneAvail = (clanStock.items["stone"] || 0) + (clanStock.items["Stone"] || 0);
+              const boneAvail = (clanStock.items["bone"] || 0) + (clanStock.items["Bone"] || 0);
+
+              const hasWoodAccess = (woodAvail > 0) || getEntitiesInRadius(bp.x, bp.y, 45).some(e => !e.destroyed && (e.properties.photosynthesis || e.properties.deep_root || e.properties.species === "oak" || e.properties.species === "willow" || e.properties.species === "pine" || e.properties.species === "tree"));
+              let hasStoneAccess = (stoneAvail > 0);
+              if (!hasStoneAccess && world) {
+                for (let r = 1; r <= 35; r += 2) {
+                  for (const off of [{dx: r, dy: 0}, {dx: -r, dy: 0}, {dx: 0, dy: r}, {dx: 0, dy: -r}, {dx: r, dy: r}, {dx: -r, dy: -r}]) {
+                    const tx = Math.max(0, Math.min((world.width || 512) - 1, bp.x + off.dx));
+                    const ty = Math.max(0, Math.min((world.height || 512) - 1, bp.y + off.dy));
+                    const t = world.getTile(tx, ty);
+                    if (t === 4 || t === 1) {
+                      hasStoneAccess = true;
+                      break;
+                    }
+                  }
+                  if (hasStoneAccess) break;
+                }
+              }
+
+              let style = "mixed";
+              if (resType === "bone" && boneAvail >= 6) {
+                style = "bone";
+              } else if (hasWoodAccess && hasStoneAccess) {
+                // Preferred style: Mixed Wood & Stone House!
+                style = "mixed";
+              } else if (hasStoneAccess && !hasWoodAccess) {
+                style = "stone";
+              } else if (hasWoodAccess && !hasStoneAccess) {
+                style = "wood";
+              } else {
+                style = "mixed";
+              }
+
+              const newHouse = createHouseEntity(bp.x, bp.y, houseOwnerId, ownerName, style, boneOwner);
+              newHouse.properties.group = group;
+              newHouse.properties.groupId = group.id;
+              newHouse.properties.house.ownerId = houseOwnerId;
+              newHouse.properties.house.ownerName = ownerName;
+              newHouse.properties.house.woodCurrent = resType === "wood" ? 1 : 0;
+              newHouse.properties.house.stoneCurrent = resType === "stone" ? 1 : 0;
+              newHouse.properties.house.boneCurrent = resType === "bone" ? 1 : 0;
+              newHouse.properties.house.isCompleted = (newHouse.properties.house.woodCurrent >= (newHouse.properties.house.woodCost ?? 3) && newHouse.properties.house.stoneCurrent >= (newHouse.properties.house.stoneCost ?? 2) && (newHouse.properties.house.boneCurrent || 0) >= (newHouse.properties.house.boneCost ?? 0));
+              entities.push(newHouse);
+              registerEntitySpatial(newHouse);
+              return;
+            } else if (houseEntity && !houseEntity.properties.house?.isCompleted && dist <= 1 && this.actionTimer >= 0.5) {
+              const h = houseEntity.properties.house;
+              let contributed = false;
+              const wCost = h.woodCost ?? 3;
+              const sCost = h.stoneCost ?? 2;
+              const bCost = h.boneCost ?? 0;
+              for (const [k, p] of Object.entries(ent.properties)) {
+                if (k.startsWith("arm") && p && p.heldItem) {
+                  const rType = p.heldItem.resourceType;
+                  if (rType === "wood" && h.woodCurrent < wCost) {
+                    h.woodCurrent++;
+                    p.heldItem = null;
+                    contributed = true;
+                    break;
+                  } else if (rType === "stone" && h.stoneCurrent < sCost) {
+                    h.stoneCurrent++;
+                    p.heldItem = null;
+                    contributed = true;
+                    break;
+                  } else if (rType === "bone" && (h.boneCurrent || 0) < bCost) {
+                    h.boneCurrent = (h.boneCurrent || 0) + 1;
+                    p.heldItem = null;
+                    contributed = true;
+                    break;
+                  } else if (h.woodCurrent < wCost || h.stoneCurrent < sCost || (h.boneCurrent || 0) < bCost) {
+                    if (h.woodCurrent < wCost) h.woodCurrent++;
+                    else if (h.stoneCurrent < sCost) h.stoneCurrent++;
+                    else h.boneCurrent = (h.boneCurrent || 0) + 1;
+                    p.heldItem = null;
+                    contributed = true;
+                    break;
+                  }
+                }
+              }
+              if (contributed) {
+                this.actionTimer = 0;
+                if (h.woodCurrent >= wCost && h.stoneCurrent >= sCost && (h.boneCurrent || 0) >= bCost) {
+                  h.isCompleted = true;
+                  if (!h.ownerId || !getEntityById(h.ownerId) || getEntityById(h.ownerId).destroyed) {
+                    const existingHouses = entities.filter(e => !e.destroyed && e.properties.house?.ownerId && e !== houseEntity);
+                    const housedIds = new Set(existingHouses.map(e => e.properties.house.ownerId));
+                    const homeless = (group.members || []).map(id => getEntityById(id)).find(m => m && !m.destroyed && m.properties.life && !housedIds.has(m.id));
+                    if (homeless) {
+                      h.ownerId = homeless.id;
+                      h.ownerName = homeless.properties.name;
+                      houseEntity.properties.name = `Casa de ${homeless.properties.name}`;
+                    } else {
+                      h.ownerId = ent.id;
+                      h.ownerName = ent.properties.name;
+                      houseEntity.properties.name = `Casa de ${ent.properties.name}`;
+                    }
+                  }
+                  recordWorldEvent({
+                    opcode: OP_BUILD,
+                    type: "BUILD",
+                    primaryEntityId: ent.id,
+                    location: { x: bp.x, y: bp.y },
+                    description: `${ent.properties.name} concluiu a construção da ${houseEntity.properties.name || "Casa"}!`,
+                    tick: currentTick,
+                    timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+                    metadata: { structureName: houseEntity.properties.name, clan: group.name }
+                  });
+                }
+                return;
+              }
+            }
+          } else {
+            const wallEntity = getEntityAtTileByProp(bp.x, bp.y, "structure");
+            if (!wallEntity && dist <= 1 && this.actionTimer >= 0.5) {
+              let resType = null;
+              for (const [k, p] of Object.entries(ent.properties)) {
+                if (k.startsWith("arm") && p && (p.heldItem?.resourceType === "stone" || p.heldItem?.resourceType === "bone")) {
+                  resType = p.heldItem.resourceType;
+                  p.heldItem = null;
+                  break;
+                }
+              }
+              this.actionTimer = 0;
+              const wall = createWallEntity(bp.x, bp.y, group.name, "stone");
+              wall.stoneCurrent = 1;
+              wall.isConstructed = (wall.stoneCurrent >= (wall.stoneCost ?? 2));
+              entities.push(wall);
+              return;
+            } else if (wallEntity && !wallEntity.isConstructed && dist <= 1 && this.actionTimer >= 0.5) {
+              let contributed = false;
+              for (const [k, p] of Object.entries(ent.properties)) {
+                if (k.startsWith("arm") && p && p.heldItem) {
+                  if ((p.heldItem.resourceType === "stone" || p.heldItem.resourceType === "bone") && (wallEntity.stoneCurrent || 0) < (wallEntity.stoneCost ?? 2)) {
+                    wallEntity.stoneCurrent = (wallEntity.stoneCurrent || 0) + 1;
+                    p.heldItem = null;
+                    contributed = true;
+                    break;
+                  }
+                }
+              }
+              if (contributed) {
+                this.actionTimer = 0;
+                if ((wallEntity.stoneCurrent || 0) >= (wallEntity.stoneCost ?? 2)) {
+                  wallEntity.isConstructed = true;
+                  recordWorldEvent({
+                    opcode: OP_BUILD,
+                    type: "BUILD",
+                    primaryEntityId: ent.id,
+                    location: { x: bp.x, y: bp.y },
+                    description: `${ent.properties.name} ergueu a Muralha de Pedra para o reino '${group.name}'!`,
+                    tick: currentTick,
+                    timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+                    metadata: { structureName: wallEntity.properties.name, clan: group.name }
+                  });
+                }
+                return;
+              }
+            }
+          }
+        }
+
+        // Only drop material if hands are holding an unneeded material and 100% of ALL clan blueprints are completed
+        const hasAnyUnbuiltBlueprint = blueprint.some(bp => {
+          if (bp.type === "warehouse") {
+            const wh = getEntityAtTileByProp(bp.x, bp.y, "warehouse");
+            return !wh || !wh.properties.warehouse?.isCompleted;
+          } else if (bp.type === "campfire") {
+            const cf = getEntityAtTileByProp(bp.x, bp.y, "campfire");
+            return !cf || cf.isConstructed === false;
+          } else if (bp.type === "well") {
+            const wl = getEntityAtTileByProp(bp.x, bp.y, "well");
+            return !wl || !wl.properties.well?.isCompleted;
+          } else if (bp.type === "gate" || bp.type === "door") {
+            const g = getEntityAtTileByProp(bp.x, bp.y, "door");
+            return !g || !g.isConstructed;
+          } else if (bp.type === "house") {
+            const h = getEntityAtTileByProp(bp.x, bp.y, "house");
+            return !h || !h.properties.house?.isCompleted;
+          } else if (bp.type === "wall") {
+            const w = getEntityAtTileByProp(bp.x, bp.y, "structure");
+            return !w || !w.isConstructed;
+          }
+          return false;
+        });
+
+        // Store unneeded materials in Clan Warehouse if present, or ground
+        if (!hasAnyUnbuiltBlueprint && (inClaimedZone || distToBase <= 4) && distToBase <= 2) {
+          const warehouse = getGroupWarehouse(group, entities);
+          if (warehouse) {
+            for (const [k, p] of Object.entries(ent.properties)) {
+              if (k.startsWith("arm") && p && p.heldItem) {
+                warehouse.properties.warehouse.items.push(p.heldItem);
+                p.heldItem = null;
+              }
+            }
+          } else {
+            dropHeldItem(ent, entities, world);
+          }
+        }
+      }
+
+      // B. Crafter Bone Sculpting (Crafting weapons and artifacts from bones)
+      let carryingBone = null;
+      let boneArmKey = null;
+      for (const [k, p] of Object.entries(ent.properties)) {
+        if (k.startsWith("arm") && p && p.heldItem && (p.heldItem.resourceType === "bone" || p.heldItem.name?.includes("Osso") || p.heldItem.name?.includes("Dente"))) {
+          carryingBone = p.heldItem;
+          boneArmKey = k;
+          break;
+        }
+      }
+
+      if (carryingBone && inClaimedZone && this.actionTimer >= 1.0) {
+        this.actionTimer = 0;
+        const ownerName = carryingBone.ownerName || carryingBone.sourceName || "Herói Ancestral";
+        const isWeapon = Math.random() < 0.55;
+        let craftedItem = null;
+
+        if (isWeapon) {
+          const weaponTypes = [
+            { name: `Lança de Fêmur de ${ownerName}`, damage: 38, skin: "Item_Spear.png" },
+            { name: `Adaga de Osso de ${ownerName}`, damage: 28, skin: "Item_Dagger.png" },
+            { name: `Clava de Crânio de ${ownerName}`, damage: 35, skin: "Item_Club.png" },
+            { name: `Arco de Costela de ${ownerName}`, damage: 32, skin: "Item_Bow.png" },
+            { name: `Glaive de Espinha de ${ownerName}`, damage: 40, skin: "Item_Spear.png" }
+          ];
+          const chosen = weaponTypes[Math.floor(Math.random() * weaponTypes.length)];
+          craftedItem = {
+            name: chosen.name,
+            damage: chosen.damage,
+            isWeapon: true,
+            weight: 1,
+            ownerName: ownerName,
+            render: { skin: chosen.skin, color: 0xfff4f1e8, backcolor: 0x00000000 }
+          };
+        } else {
+          const artifactTypes = [
+            { name: `Cálice de Crânio de ${ownerName}`, value: 150, skin: "Item_Cup.png" },
+            { name: `Flauta de Tíbia de ${ownerName}`, value: 120, skin: "Item_Staff.png" },
+            { name: `Totem Sagrado de ${ownerName}`, value: 200, skin: "Item_Totem.png" },
+            { name: `Estatueta Macabra de ${ownerName}`, value: 95, skin: "Item_Figurine.png" },
+            { name: `Amuleto da Sorte de ${ownerName}`, value: 110, skin: "Item_Amulet.png" }
+          ];
+          const chosen = artifactTypes[Math.floor(Math.random() * artifactTypes.length)];
+          craftedItem = {
+            name: chosen.name,
+            value: chosen.value,
+            isArtifact: true,
+            weight: 1,
+            ownerName: ownerName,
+            render: { skin: chosen.skin, color: 0xfff4f1e8, backcolor: 0x00000000 }
+          };
+        }
+
+        ent.properties[boneArmKey].heldItem = craftedItem;
+        recordWorldEvent({
+          opcode: OP_BUILD,
+          type: "CRAFT",
+          primaryEntityId: ent.id,
+          location: { x: ent.x, y: ent.y },
+          description: `${ent.properties.name} esculpiu habilmente um(a) '${craftedItem.name}' a partir dos ossos de ${ownerName}!`,
+          tick: currentTick,
+          timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+          metadata: { craftedName: craftedItem.name, ownerName: ownerName }
+        });
+        return;
+      }
+
+      // C. Home Food Pantry / Storing & Eating at Home
+      const ownHouse = getOwnHouse(ent.id, entities);
+      if (ownHouse) {
+        const distToHouse = Math.abs(ownHouse.x - ent.x) + Math.abs(ownHouse.y - ent.y);
+        // Storing food when not starving
+        if (isCarryingFood && distToHouse <= 1 && ent.properties.life?.energy >= (ent.properties.life?.max || 5000) * 0.60) {
+          for (const [k, p] of Object.entries(ent.properties)) {
+            if (k.startsWith("arm") && p && p.heldItem && (p.heldItem.nutrition || p.heldItem.resourceType === "food" || p.heldItem.resourceType === "fruit" || p.heldItem.resourceType === "meat")) {
+              if (!ownHouse.properties.house.foodStorage) ownHouse.properties.house.foodStorage = [];
+              if (ownHouse.properties.house.foodStorage.length < 6) {
+                ownHouse.properties.house.foodStorage.push(p.heldItem);
+                p.heldItem = null;
+                break;
+              }
+            }
+          }
+        }
+
+        // Eating from pantry when at home / before sleep
+        if (distToHouse <= 1 && ent.properties.life?.energy < (ent.properties.life?.max || 5000) * 0.85) {
+          if (ownHouse.properties.house.foodStorage && ownHouse.properties.house.foodStorage.length > 0 && ent.properties.stomach) {
+            if (ent.properties.stomach.items.length < ent.properties.stomach.capacity) {
+              const food = ownHouse.properties.house.foodStorage.shift();
+              ent.properties.stomach.items.push({
+                name: food.name || "Comida Caseira",
+                foodType: food.foodType || "fruit",
+                nutrition: food.nutrition || 600,
+                totalTurns: food.digestDuration || 25,
+                remainingTurns: food.digestDuration || 25
+              });
+            }
+          }
+        }
+      }
+
+      // D. Storing Surplus & Withdrawing Needed Building Materials from Clan Warehouse
+      const completedWarehouse = getGroupWarehouse(group, entities);
+      if (completedWarehouse) {
+        const distToWh = Math.abs(completedWarehouse.x - ent.x) + Math.abs(completedWarehouse.y - ent.y);
+        if (distToWh <= 1) {
+          const blueprint = getClanBlueprintTiles(group);
+          let needsWood = false;
+          let needsStone = false;
+          for (const bp of blueprint) {
+            if (bp.type === "campfire") {
+              const cf = getEntityAtTileByProp(bp.x, bp.y, "campfire");
+              if (!cf || cf.isConstructed === false) needsWood = true;
+            } else if (bp.type === "well") {
+              const wl = getEntityAtTileByProp(bp.x, bp.y, "well");
+              if (!wl || !wl.properties.well?.isCompleted) { needsWood = true; needsStone = true; }
+            } else if (bp.type === "house") {
+              const hs = getEntityAtTileByProp(bp.x, bp.y, "house");
+              if (!hs || !hs.properties.house?.isCompleted) { needsWood = true; needsStone = true; }
+            }
+          }
+
+          // Deposit surplus items only (when hands hold items not immediately needed)
+          for (const [k, p] of Object.entries(ent.properties)) {
+            if (k.startsWith("arm") && p && p.heldItem && p.heldItem.resourceType !== "torch" && p.heldItem.resourceType !== "seed") {
+              const rType = p.heldItem.resourceType;
+              const isNeededNow = (rType === "wood" && needsWood) || ((rType === "stone" || rType === "bone") && needsStone);
+              if (!isNeededNow) {
+                completedWarehouse.properties.warehouse.items = completedWarehouse.properties.warehouse.items || [];
+                completedWarehouse.properties.warehouse.items.push(p.heldItem);
+                p.heldItem = null;
+              }
+            }
+          }
+
+          // Withdraw needed materials if hands are free
+          if (freeArm && !freeArm.heldItem && (needsWood || needsStone)) {
+            const whItems = completedWarehouse.properties.warehouse.items || [];
+            const matIdx = whItems.findIndex(i => (needsWood && (i.resourceType === "wood" || i.name?.includes("Wood"))) || (needsStone && (i.resourceType === "stone" || i.resourceType === "bone" || i.name?.includes("Stone"))));
+            if (matIdx !== -1) {
+              const takenItem = whItems.splice(matIdx, 1)[0];
+              freeArm.heldItem = takenItem;
+            }
+          }
+        }
+      }
+
+      // B. Farming / Cultivating (if holding Seed)
+      if (isCarryingSeed && inClaimedZone) {
+        let canPlant = false;
+        let targetX = ent.x;
+        let targetY = ent.y;
+
+        for (const off of [{dx:0,dy:0}, {dx:1,dy:0}, {dx:-1,dy:0}, {dx:0,dy:1}, {dx:0,dy:-1}]) {
+          const px = ent.x + off.dx;
+          const py = ent.y + off.dy;
+          const tile = world.getTile(px, py);
+          const isLand = (tile !== 2 && tile !== 5 && tile !== 1 && tile !== 4);
+          const hasNearbyPlant = !!getEntityAtTileByProp(px, py, "photosynthesis") || !!getEntityAtTileByProp(px, py, "deep_root");
+          if (isLand && !hasNearbyPlant) {
+            targetX = px;
+            targetY = py;
+            canPlant = true;
+            break;
+          }
+        }
+
+        if (canPlant && this.actionTimer >= 0.5) {
+          this.actionTimer = 0;
+          let seedSpecies = "oak";
+          for (const [k, p] of Object.entries(ent.properties)) {
+            if (k.startsWith("arm") && p && p.heldItem?.resourceType === "seed") {
+              seedSpecies = p.heldItem.seedSpecies || "oak";
+              p.heldItem = null;
+              break;
+            }
+          }
+
+          let plantedTree = null;
+          const plantTile = world.getTile(targetX, targetY);
+          if (seedSpecies === "cactus" || plantTile === 3) plantedTree = createCactus(targetX, targetY);
+          else if (seedSpecies === "willow") plantedTree = createWillowTree(targetX, targetY);
+          else if (seedSpecies === "pine") plantedTree = createPineTree(targetX, targetY);
+          else if (seedSpecies === "berry") plantedTree = createBerryBush(targetX, targetY);
+          else plantedTree = createOakTree(targetX, targetY);
+
+          entities.push(plantedTree);
+          registerEntitySpatial(plantedTree);
+          ent.emote = 2;
+          return;
+        }
+      }
+
+      // C. Stockpiling Food / Meat
+      if (isCarryingMeat && (inClaimedZone || distToBase <= 4)) {
+        for (const [k, p] of Object.entries(ent.properties)) {
+          if (k.startsWith("arm") && p && p.heldItem?.resourceType === "meat") {
+            p.heldItem = null;
+            break;
+          }
+        }
+        if (!group.storage) group.storage = [];
+        group.storage.push("meat");
+      }
+
+      // D. Dropping Feces Outside Territory (Cleaning Task)
+      if (isCarryingFeces && !inClaimedZone) {
+        dropHeldItem(ent, entities, world);
+      }
+
+      // ---------------------------------------------------------------------
+      // 3. OPPORTUNITY ACTIONS WITH FREE HANDS (Just-in-Time Material Pickup & Mining)
+      // ---------------------------------------------------------------------
+      if (freeArm && !isCarryingMat && !isCarryingSeed && !isCarryingMeat && !isCarryingFeces) {
+        // A. Faxina: Pick up feces inside claimed zones to discard outside
+        const nearbyFecesInBase = getEntitiesInRadius(ent.x, ent.y, 1).find(e => !e.destroyed && (e.properties.resourceType === "feces" || e.properties.edible?.foodType === "feces") && isTileInClaimedZones(e.x, e.y, group.claimedZones));
+        if (nearbyFecesInBase && energyRatio > 0.40) {
+          nearbyFecesInBase.destroyed = true;
+          freeArm.heldItem = { name: "Excrement / Feces", resourceType: "feces", weight: 1 };
+          return;
+        }
+
+        // Calculate exact resource needs for Houses -> Walls -> Gates
+        const blueprint = getClanBlueprintTiles(group);
+        let totalWoodNeeded = 0;
+        let totalStoneNeeded = 0;
+
+        for (const bp of blueprint) {
+          if (bp.type === "warehouse") {
+            const wh = getEntityAtTileByProp(bp.x, bp.y, "warehouse");
+            if (!wh) { totalWoodNeeded += 4; totalStoneNeeded += 4; }
+            else if (!wh.properties.warehouse?.isCompleted) {
+              const w = wh.properties.warehouse;
+              totalWoodNeeded += Math.max(0, (w.woodCost ?? 4) - (w.woodCurrent || 0));
+              totalStoneNeeded += Math.max(0, (w.stoneCost ?? 4) - (w.stoneCurrent || 0));
+            }
+          } else if (bp.type === "campfire") {
+            const cf = getEntityAtTileByProp(bp.x, bp.y, "campfire");
+            if (!cf) { totalWoodNeeded += 3; }
+            else if (cf.isConstructed === false) {
+              totalWoodNeeded += Math.max(0, (cf.woodCost ?? 3) - (cf.woodCurrent || 0));
+            }
+          } else if (bp.type === "well") {
+            const wl = getEntityAtTileByProp(bp.x, bp.y, "well");
+            if (!wl) { totalWoodNeeded += 2; totalStoneNeeded += 4; }
+            else if (!wl.properties.well?.isCompleted) {
+              const w = wl.properties.well;
+              totalWoodNeeded += Math.max(0, (w.woodCost ?? 2) - (w.woodCurrent || 0));
+              totalStoneNeeded += Math.max(0, (w.stoneCost ?? 4) - (w.stoneCurrent || 0));
+            }
+          } else if (bp.type === "house") {
+            const h = getEntityAtTileByProp(bp.x, bp.y, "house");
+            if (!h) { totalWoodNeeded += 3; totalStoneNeeded += 2; }
+            else if (!h.properties.house?.isCompleted) {
+              const hp = h.properties.house;
+              totalWoodNeeded += Math.max(0, (hp.woodCost ?? 3) - (hp.woodCurrent || 0));
+              totalStoneNeeded += Math.max(0, (hp.stoneCost ?? 2) - (hp.stoneCurrent || 0));
+            }
+          } else if (bp.type === "gate" || bp.type === "door") {
+            const g = getEntityAtTileByProp(bp.x, bp.y, "door");
+            if (!g || !g.isConstructed) totalWoodNeeded += 2;
+          } else if (bp.type === "wall") {
+            const w = getEntityAtTileByProp(bp.x, bp.y, "structure");
+            if (!w || !w.isConstructed) totalStoneNeeded += 2;
+          }
+        }
+
+        const warehouse = getGroupWarehouse(group, entities);
+        const storedWood = (group.storage || []).filter(i => i === "wood").length + (warehouse?.properties?.warehouse?.items?.filter(i => i.resourceType === "wood" || i.name?.includes("Wood"))?.length || 0);
+        const storedStone = (group.storage || []).filter(i => i === "stone").length + (warehouse?.properties?.warehouse?.items?.filter(i => i.resourceType === "stone" || i.name?.includes("Stone"))?.length || 0);
+
+        const looseWoodInTerritory = entities.filter(e => !e.destroyed && e.properties.resourceType === "wood" && isTileInClaimedZones(e.x, e.y, group.claimedZones)).length;
+        const looseStoneInTerritory = entities.filter(e => !e.destroyed && e.properties.resourceType === "stone" && isTileInClaimedZones(e.x, e.y, group.claimedZones)).length;
+
+        const totalAvailableWood = storedWood + looseWoodInTerritory;
+        const totalAvailableStone = storedStone + looseStoneInTerritory;
+
+        const needsWood = (totalAvailableWood < totalWoodNeeded + 2) && (totalAvailableWood < 12);
+        const needsStone = (totalAvailableStone < totalStoneNeeded + 2) && (totalAvailableStone < 12);
+        const hasUnbuiltStruct = totalWoodNeeded > 0 || totalStoneNeeded > 0;
+
+        // B. Just-In-Time Resource Pickup (ONLY if unbuilt structure exists)
+        if (hasUnbuiltStruct) {
+          const nearbyRes = getEntitiesInRadius(ent.x, ent.y, 2).find(e => !e.destroyed && Math.max(Math.abs(e.x - ent.x), Math.abs(e.y - ent.y)) <= 1 && ((e.properties.resourceType === "wood" && needsWood) || (e.properties.resourceType === "stone" && needsStone)));
+          if (nearbyRes) {
+            const isStone = nearbyRes.properties.resourceType === "stone";
+            const resName = isStone ? "Stone Block" : "Wood Log";
+            nearbyRes.destroyed = true;
+            freeArm.heldItem = { name: resName, resourceType: isStone ? "stone" : "wood", weight: 1 };
+            return;
+          }
+
+          // C. Just-In-Time Tree Chopping (Strict quota: halts once needed wood is available)
+          if (needsWood) {
+            const nearbyTree = getEntitiesInRadius(ent.x, ent.y, 2).find(e => !e.destroyed && Math.max(Math.abs(e.x - ent.x), Math.abs(e.y - ent.y)) <= 1 && (e.properties.photosynthesis || e.properties.deep_root || e.properties.species === "oak" || e.properties.species === "willow" || e.properties.species === "pine" || e.properties.species === "tree"));
+
+            if (nearbyTree && this.actionTimer >= 0.4) {
+              this.actionTimer = 0;
+              const treeSpecies = nearbyTree.properties.species || "oak";
+              const treeX = nearbyTree.x;
+              const treeY = nearbyTree.y;
+              nearbyTree.destroyed = true;
+
+              // Pick up 1 wood log directly
+              freeArm.heldItem = { name: "Wood Log", resourceType: "wood", weight: 1 };
+
+              // Drop 1 fertile seed for replanting
+              if (entities) {
+                const seedEntity = createEntity(
+                  {
+                    name: `Seed (${treeSpecies})`,
+                    resourceType: "seed",
+                    render: { skin: "Item_Egg.png", color: 0xffa0783c, backcolor: 0x00000000 },
+                    germination: createSeedGerminationProp(treeSpecies, 8.0, 0.15)
+                  },
+                  treeX,
+                  treeY
+                );
+                entities.push(seedEntity);
+              }
+              return;
+            }
+          }
+
+          // D. Just-In-Time Mining from adjacent rock (Quarrying stone)
+          if (needsStone && world) {
+            const currentTile = world.getTile(ent.x, ent.y);
+            let adjacentStone = (currentTile === 4 || currentTile === 1);
+            if (!adjacentStone) {
+              const offsets = [
+                {dx:1,dy:0}, {dx:-1,dy:0}, {dx:0,dy:1}, {dx:0,dy:-1},
+                {dx:1,dy:1}, {dx:1,dy:-1}, {dx:-1,dy:1}, {dx:-1,dy:-1}
+              ];
+              for (const off of offsets) {
+                const at = world.getTile(ent.x + off.dx, ent.y + off.dy);
+                if (at === 4 || at === 1) {
+                  adjacentStone = true;
+                  break;
+                }
+              }
+            }
+
+            if (adjacentStone && this.actionTimer >= 0.4) {
+              this.actionTimer = 0;
+              freeArm.heldItem = { name: "Stone Block", resourceType: "stone", weight: 1 };
+              return;
+            }
+          }
+        }
+
+        // E. Territory Ground Cleaning & Hauling to Warehouse/Pantry (Collect loose items & food to save FPS and stock base)
+        if (inClaimedZone) {
+          const nearbyGroundItem = getEntitiesInRadius(ent.x, ent.y, 2).find(e =>
+            !e.destroyed &&
+            !e.properties.photosynthesis &&
+            !e.properties.deep_root &&
+            !e.properties.structure &&
+            !e.properties.house &&
+            !e.properties.door &&
+            !e.properties.life &&
+            !e.properties.torch &&
+            !e.properties.campfire &&
+            isTileInClaimedZones(e.x, e.y, group.claimedZones) &&
+            (!!e.properties.edible || !!e.properties.resourceType || !!e.properties.germination || e.properties.species === "item" || !!e.properties.attackBonus || !!e.properties.isWeapon || !!e.properties.artifact)
+          );
+          if (nearbyGroundItem) {
+            nearbyGroundItem.destroyed = true;
+            const resType = nearbyGroundItem.properties.resourceType || (nearbyGroundItem.properties.edible ? (nearbyGroundItem.properties.edible.foodType || "food") : "item");
+            freeArm.heldItem = {
+              name: nearbyGroundItem.properties.name || (nearbyGroundItem.properties.resourceType ? `${nearbyGroundItem.properties.resourceType}` : "Item"),
+              resourceType: resType,
+              nutrition: nearbyGroundItem.properties.edible?.nutrition || 600,
+              weight: 1
+            };
+            return;
+          }
+        }
+      }
+    }
+  };
+}
+
+// Aliases for compatibility
+export function createMinerProp() { return createGroupMemberProp(); }
+export function createBuilderProp() { return createGroupMemberProp(); }
+export function createCrafterProp() { return createGroupMemberProp(); }
+export function createFarmerProp() { return createGroupMemberProp(); }
+export function createHunterProp() { return createGroupMemberProp(); }
+export function createExplorerProp() { return createGroupMemberProp(); }
+
+/**
+ * Wood Item
+ */
+export function createWoodItem(x, y) {
+  return createEntity(
+    {
+      name: "Wood Log",
+      resourceType: "wood",
+      render: { skin: "Item_Wood.png", color: 0xffa06e32, backcolor: 0x00000000 }
+    },
+    x,
+    y
+  );
+}
+
+/**
+ * Stone Item
+ */
+export function createStoneItem(x, y) {
+  return createEntity(
+    {
+      name: "Stone Block",
+      resourceType: "stone",
+      render: { skin: "Feature_Boulders.png", color: 0xffc8c8c8, backcolor: 0x00000000 }
+    },
+    x,
+    y
+  );
+}
+
+/**
+ * Tooth Item (Drop when mouth loses teeth)
+ */
+export function createToothItem(x, y, ownerName = "Creature") {
+  return createEntity(
+    {
+      name: `Dente de ${ownerName}`,
+      resourceType: "bone",
+      ownerName: ownerName,
+      render: { skin: "Item_Bone.png", color: 0xfff5f5f0, backcolor: 0x00000000 },
+      edible: { nutrition: 150, foodType: "bone", digestDuration: 15, sourceName: ownerName }
+    },
+    x,
+    y
+  );
+}
+
+/**
+ * Bone Item (Raw bone drop carrying original owner name for crafting weapons, artifacts & structures)
+ */
+export function createBoneItem(x, y, ownerName = "Creature") {
+  return createEntity(
+    {
+      name: `Osso de ${ownerName}`,
+      resourceType: "bone",
+      ownerName: ownerName,
+      render: { skin: "Item_Bone.png", color: 0xfff4f1e8, backcolor: 0x00000000 },
+      edible: { nutrition: 120, foodType: "bone", digestDuration: 20, sourceName: ownerName }
+    },
+    x,
+    y
+  );
+}
+
+/**
+ * Violent Trait (+25% Attack Damage, admires violence and gains affinity with creatures dealing damage nearby)
+ */
+export function createViolentProp() {
+  return {
+    name: "violent",
+    damageMultiplier: 1.25,
+    effect(ent, dt) {}
+  };
+}
+
+/**
+ * Pacifist Trait (-30% Attack Damage, flees combat, abhors violence and loses affinity with creatures dealing damage nearby)
+ */
+export function createPacifistProp() {
+  return {
+    name: "pacifist",
+    damageMultiplier: 0.70,
+    effect(ent, dt) {}
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 2. Combat & Attack / Defense Behaviors
+// ---------------------------------------------------------------------------
+
+/**
+ * Combat Behavior: Attacking with Arms, Paws/Claws, Mouth and Legs, Defending with Limbs/Shields
+ * - Hunger Hunt: Targets specific edible limbs to sever, take food, and disengage/eat without needing to kill.
+ * - Hatred/War: Focuses lethal strikes on vitals with the intent to slay the enemy.
+ */
+export function createCombatProp(attackInterval = 1.2, aggroRange = 3) {
+  return {
+    attackTimer: 0,
+    attackInterval,
+    aggroRange,
+    effect(ent, dt, world, entities) {
+      if (!ent.properties.brain || !ent.properties.life || ent.properties.life.energy <= 100) return;
+
+      // Mystic Grace prevents combat while active!
+      // Disengagement cooldown after securing food from predation
+      if (ent._combatDisengageUntil && currentTick < ent._combatDisengageUntil) return;
+
+      this.attackTimer = (this.attackTimer || 0) + dt;
+      if (this.attackTimer < this.attackInterval) return;
+
+      const energyRatio = ent.properties.life.energy / ent.properties.life.max;
+      const isDesperateHunger = energyRatio <= 0.28;
+
+      // Find nearby combat target within attack range
+      let combatTarget = null;
+      let targetIsHate = false;
+      let targetIsHunger = false;
+
+      const nearbyCombatants = getEntitiesInRadius(ent.x, ent.y, 1);
+
+      for (const other of nearbyCombatants) {
+        if (other !== ent && !other.destroyed && other.properties.life) {
+          // Never attack members of the same group/clan!
+          if (ent.properties.group && other.properties.group && ent.properties.group === other.properties.group) {
+            continue;
+          }
+
+          const dist = Math.abs(other.x - ent.x) + Math.abs(other.y - ent.y);
+          if (dist === 1) {
+            const isAtWar = ent.properties.group?.wars && other.properties.group && ent.properties.group.wars.includes(other.properties.group.id);
+            const affinity = ent.properties.brain.affinities?.[other.id] !== undefined ? ent.properties.brain.affinities[other.id] : 0;
+            const isHateOrWar = isAtWar || affinity < -20 || (ent.properties.violent && !isDesperateHunger);
+            const isHunger = isDesperateHunger && !isHateOrWar;
+
+            if (isHateOrWar || isHunger || (ent.properties.brain.personality?.aggression || 0) > 0.45) {
+              combatTarget = other;
+              targetIsHate = isHateOrWar;
+              targetIsHunger = isHunger;
+              break;
+            }
+          }
+        }
+      }
+
+      // Structure Attacking: If no living creature to attack, attack adjacent enemy structures (walls, gates, houses) during war or hostility
+      if (!combatTarget) {
+        for (const other of nearbyCombatants) {
+          if (other !== ent && !other.destroyed && other.properties.structure) {
+            const dist = Math.abs(other.x - ent.x) + Math.abs(other.y - ent.y);
+            if (dist === 1) {
+              const isOwnGroup = ent.properties.group && other.properties.house?.ownerId && ent.properties.group.members?.includes(other.properties.house.ownerId);
+              const isOwnGate = ent.properties.door?.owners && ent.properties.door.owners.includes(ent.id);
+              if (!isOwnGroup && !isOwnGate) {
+                const isViolentOrWar = ent.properties.violent || (ent.properties.group?.wars && ent.properties.group.wars.length > 0) || (ent.properties.brain.personality?.aggression || 0) > 0.4;
+                if (isViolentOrWar) {
+                  combatTarget = other;
+                  targetIsHate = true;
+                  break;
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (!combatTarget) return;
+      this.attackTimer = 0;
+      const target = combatTarget;
+
+      // If target is a structure (House, Wall, Gate): apply direct siege damage
+      if (target.properties.structure) {
+        let siegePower = 35;
+        if (ent.properties.violent) siegePower *= 1.35;
+        for (const [k, prop] of Object.entries(ent.properties)) {
+          if (k.startsWith("arm") && prop && prop.heldItem?.damage) {
+            siegePower += prop.heldItem.damage * 0.8;
+            break;
+          }
+        }
+        const struct = typeof target.properties.structure === "object" ? target.properties.structure : { condition: 500, maxCondition: 500, defense: 20 };
+        target.properties.structure = struct;
+        const defense = struct.defense || 20;
+        const netDmg = Math.max(5, Math.round(siegePower - defense * 0.5));
+        struct.condition = Math.max(0, (struct.condition || struct.maxCondition || 500) - netDmg);
+        target.combatFlash = 6;
+
+        if (struct.condition <= 0) {
+          target.destroyed = true;
+          recordWorldEvent({
+            opcode: OP_DEATH,
+            type: "DEATH",
+            primaryEntityId: ent.id,
+            secondaryEntityId: target.id,
+            location: { x: target.x, y: target.y },
+            description: `${ent.properties.name} atacou e destruiu completamente '${target.properties.name}'!`,
+            tick: currentTick,
+            timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+            metadata: { victimName: target.properties.name, killerName: ent.properties.name }
+          });
+        }
+        return;
+      }
+
+      // Free hands: if holding a non-weapon resource/food, drop to ground and remember location
+      for (const [k, prop] of Object.entries(ent.properties)) {
+        if (k.startsWith("arm") && prop && prop.heldItem && !prop.heldItem.damage && Math.random() < 0.75) {
+          const droppedItem = prop.heldItem.entity || createWoodItem(ent.x, ent.y);
+          if (entities) entities.push(droppedItem);
+          if (ent.properties.brain?.rememberObject) ent.properties.brain.rememberObject(droppedItem);
+          prop.heldItem = null;
+        }
+      }
+
+      // 1. Determine Weapon / Limb Used for Attack
+      let attackPower = 0;
+      let usedLimbName = "body strike";
+      let usedLimb = null;
+
+      // 1.1 Check arms first (bipeds with weapons/fists)
+      for (const [key, prop] of Object.entries(ent.properties)) {
+        if (key.startsWith("arm") && prop && prop.condition > 10) {
+          const limbFactor = (prop.condition / prop.maxCondition) * prop.quality;
+          if (prop.heldItem && prop.heldItem.damage) {
+            attackPower = (prop.heldItem.damage * 0.9) * limbFactor;
+            usedLimbName = prop.heldItem.name || key;
+          } else {
+            attackPower = 28 * limbFactor;
+            usedLimbName = `punch (${key})`;
+          }
+          usedLimb = prop;
+          break;
+        }
+      }
+
+      // 1.2 Check paws with claws (beasts & quadrupeds)
+      if (!usedLimb) {
+        for (const [key, prop] of Object.entries(ent.properties)) {
+          if (key.startsWith("paw") && prop && prop.condition > 10) {
+            const limbFactor = (prop.condition / prop.maxCondition) * prop.quality;
+            if (prop.clawsCount > 0) {
+              attackPower = (prop.clawDamage * prop.clawsCount * 0.6 + 15) * limbFactor;
+              usedLimbName = `claw swipe (${key}, ${prop.clawsCount} claws)`;
+            } else {
+              attackPower = 8 * limbFactor;
+              usedLimbName = `paw swipe (${key})`;
+            }
+            usedLimb = prop;
+            break;
+          }
+        }
+      }
+
+      // 1.3 If no working arm/paw, try mouth bite!
+      if (!usedLimb && ent.properties.mouth && ent.properties.mouth.teethCount > 0) {
+        const teethRatio = ent.properties.mouth.teethCount / ent.properties.mouth.maxTeeth;
+        attackPower = (ent.properties.mouth.biteDamage || 32) * teethRatio;
+        usedLimbName = `bite (${ent.properties.mouth.teethCount} teeth)`;
+        usedLimb = ent.properties.mouth;
+      }
+
+      // 1.4 If still no weapon, try kicking with legs!
+      if (!usedLimb) {
+        for (const [key, prop] of Object.entries(ent.properties)) {
+          if (key.startsWith("leg") && prop && prop.condition > 15) {
+            const limbFactor = (prop.condition / prop.maxCondition) * prop.quality;
+            attackPower = 32 * limbFactor;
+            usedLimbName = `kick (${key})`;
+            usedLimb = prop;
+            break;
+          }
+        }
+      }
+
+      // Trait Modifiers on Attack Power
+      if (ent.properties.violent) {
+        attackPower *= (ent.properties.violent.damageMultiplier || 1.25);
+      }
+      if (ent.properties.pacifist) {
+        attackPower *= (ent.properties.pacifist.damageMultiplier || 0.70);
+      }
+
+      if (attackPower <= 0) return;
+
+      // 2. Target Defense Calculation (Impact absorbed by shield, arms, paws or legs)
+      let absorbedDamage = 0;
+      let defendingLimb = null;
+
+      for (const [key, prop] of Object.entries(target.properties)) {
+        if ((key.startsWith("arm") || key.startsWith("paw") || key.startsWith("leg")) && prop && prop.condition > 10) {
+          const limbFactor = (prop.condition / prop.maxCondition) * prop.quality;
+
+          if (prop.heldItem && prop.heldItem.defense) {
+            absorbedDamage = prop.heldItem.defense * 1.5 * limbFactor;
+            prop.heldItem.defense = Math.max(0, prop.heldItem.defense - 1);
+            defendingLimb = prop;
+            break;
+          } else if (!defendingLimb) {
+            absorbedDamage = 10 * limbFactor;
+            defendingLimb = prop;
+          }
+        }
+      }
+
+      if (defendingLimb && !defendingLimb.heldItem?.defense) {
+        const defDmg = Math.round(absorbedDamage * 0.6);
+        defendingLimb.condition = Math.max(0, defendingLimb.condition - defDmg);
+        if (target.properties.brain) {
+          target.properties.brain.condition = Math.max(0, target.properties.brain.condition - Math.max(1, Math.round(defDmg * 0.25)));
+        }
+      }
+
+      // 3. Apply Damage to Target's Physical Body Parts
+      const netDamage = Math.max(8, attackPower - absorbedDamage);
+      target.combatFlash = 6;
+
+      // Every damage received affects the brain condition as well
+      if (target.properties.brain) {
+        const brainDirectDmg = Math.max(2, Math.round(netDamage * 0.35));
+        target.properties.brain.condition = Math.max(0, target.properties.brain.condition - brainDirectDmg);
+      }
+
+      const physicalParts = [];
+      for (const [pk, p] of Object.entries(target.properties)) {
+        if (p && typeof p.condition === "number" && typeof p.maxCondition === "number" && p.condition > 0 && !pk.startsWith("amputated_")) {
+          physicalParts.push({ key: pk, prop: p });
+        }
+      }
+
+      let hitPartName = "body";
+      let severedLimbEntity = null;
+
+      if (physicalParts.length > 0) {
+        // HUNGER HUNT VS HATRED KILL TARGETING:
+        let primaryTarget = null;
+
+        if (targetIsHunger) {
+          // Predation focus: specifically target edible external limbs to amputate and eat!
+          const edibleParts = physicalParts.filter(pt =>
+            pt.key.startsWith("arm") || pt.key.startsWith("leg") || pt.key.startsWith("paw") ||
+            pt.key.startsWith("wing") || pt.key.startsWith("tail") || pt.key.includes("flesh")
+          );
+          if (edibleParts.length > 0) {
+            primaryTarget = edibleParts[Math.floor(Math.random() * edibleParts.length)];
+          } else {
+            primaryTarget = physicalParts[Math.floor(Math.random() * physicalParts.length)];
+          }
+        } else if (targetIsHate) {
+          // Hatred / War focus: target vital areas (head, torso, brain, vital core) to kill!
+          const vitalParts = physicalParts.filter(pt =>
+            pt.key.includes("torso") || pt.key.includes("head") || pt.key.includes("brain") ||
+            pt.key.includes("mouth") || pt.key.includes("eye") || pt.key.includes("heart")
+          );
+          if (vitalParts.length > 0 && Math.random() < 0.70) {
+            primaryTarget = vitalParts[Math.floor(Math.random() * vitalParts.length)];
+          } else {
+            primaryTarget = physicalParts[Math.floor(Math.random() * physicalParts.length)];
+          }
+        } else {
+          primaryTarget = physicalParts[Math.floor(Math.random() * physicalParts.length)];
+        }
+
+        const mainDamage = Math.round(netDamage * (targetIsHunger ? 0.95 : 0.75));
+        primaryTarget.prop.condition = Math.max(0, primaryTarget.prop.condition - mainDamage);
+        hitPartName = `${primaryTarget.key} (-${mainDamage} cond)`;
+
+        // Tooth Loss: If mouth is hit, knock out tooth!
+        if (primaryTarget.key === "mouth" && target.properties.mouth?.loseTooth) {
+          target.properties.mouth.loseTooth(target, world, entities);
+        }
+
+        // Claw Break: If paw with claws suffers heavy hit, snap off a claw!
+        if (primaryTarget.key.startsWith("paw") && primaryTarget.prop.clawsCount > 0 && Math.random() < 0.45) {
+          primaryTarget.prop.clawsCount--;
+        }
+
+        // Secondary splash trauma to other body parts
+        for (const pt of physicalParts) {
+          if (pt !== primaryTarget && Math.random() < 0.45) {
+            const splash = Math.round(Math.max(2, netDamage * 0.18));
+            pt.prop.condition = Math.max(0, pt.prop.condition - splash);
+          }
+        }
+
+        // Traumas: Bruises, Concussions and Scars
+        if (Math.random() < 0.4) {
+          target.properties.bruise = createBruiseProp(30.0, 1);
+        }
+        if (primaryTarget.key.includes("brain") || primaryTarget.key.includes("eye") || primaryTarget.key.includes("mouth")) {
+          if (Math.random() < 0.5) target.properties.concussion = createConcussionProp(40.0);
+        }
+        if (mainDamage >= 35 && !target.properties.scar) {
+          target.properties.scar = createScarProp(primaryTarget.key, `Scar on ${primaryTarget.key}`);
+        }
+
+        // Limb Amputation if Condition drops <= 0 (Brains CANNOT be amputated!)
+        if (
+          primaryTarget.prop.condition <= 0 &&
+          primaryTarget.key !== "brain" &&
+          !primaryTarget.key.includes("brain") &&
+          !primaryTarget.prop.cannotAmputate &&
+          !primaryTarget.prop.isBrain
+        ) {
+          let limbSkin = "Item_Steak.png";
+          let limbColor = 0xffdc5050;
+          if (primaryTarget.key.startsWith("wing")) {
+            limbSkin = "Item_Cloak.png";
+            limbColor = 0xffe6e6f0;
+          } else if (primaryTarget.key.startsWith("arm") || primaryTarget.key.startsWith("paw")) {
+            limbSkin = "Creature_Hand_U.png";
+            limbColor = 0xffdc5050;
+          } else if (primaryTarget.key.startsWith("leg")) {
+            limbSkin = "Item_Drumstick.png";
+            limbColor = 0xffdc5050;
+          }
+
+          severedLimbEntity = createEntity(
+            {
+              name: `Limb (${primaryTarget.key}) of ${target.properties.name}`,
+              species: "item",
+              render: { skin: limbSkin, color: limbColor, backcolor: 0x00000000 },
+              edible: { nutrition: 1200, foodType: "meat", digestDuration: 25, partKey: primaryTarget.key },
+              lifespan: createLifespanProp(1800.0)
+            },
+            target.x + (Math.floor(Math.random() * 3) - 1),
+            target.y + (Math.floor(Math.random() * 3) - 1)
+          );
+          if (entities) entities.push(severedLimbEntity);
+
+          delete target.properties[primaryTarget.key];
+          target.properties[`amputated_${primaryTarget.key}`] = {
+            part: primaryTarget.key,
+            bleedRate: 4.0,
+            effect(e, dt) {
+              if (e.properties.life) {
+                e.properties.life.energy = Math.max(0, e.properties.life.energy - dt * this.bleedRate);
+              }
+              if (e.properties.brain) {
+                e.properties.brain.condition = Math.max(0, e.properties.brain.condition - dt * (this.bleedRate * 0.2));
+              }
+            }
+          };
+
+          recordWorldEvent({
+            type: "AMPUTATION",
+            primaryEntityId: target.id,
+            secondaryEntityId: ent.id,
+            location: { x: target.x, y: target.y },
+            description: `${target.properties.name} had limb '${primaryTarget.key}' severed by the attack of ${ent.properties.name}!`,
+            tick: currentTick,
+            timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null
+          });
+
+          // PREDATION SUCCESS: Hungry predator takes the limb, disengages from victim without killing!
+          if (targetIsHunger && severedLimbEntity) {
+            ent._huntingLimbTarget = severedLimbEntity;
+            ent._combatDisengageUntil = currentTick + 150; // Cease attacking victim
+            ent.emote = 2; // Happy with food secured
+          }
+        }
+      }
+
+      // Direct shock to vital energy: Hatred/War delivers lethal shock, Hunger focuses on taking limb
+      if (target.properties.life) {
+        const shockFactor = targetIsHate ? 5.5 : 1.8;
+        const energyShock = Math.max(8, Math.round(netDamage * shockFactor));
+        target.properties.life.energy = Math.max(0, target.properties.life.energy - energyShock);
+      }
+
+      // 4. Record indexed ATTACK event
+      const attackerName = ent.properties.name || `Entity #${ent.id}`;
+      const targetName = target.properties.name || `Entity #${target.id}`;
+      const intentLabel = targetIsHunger ? " [Hunting For Food]" : (targetIsHate ? " [Lethal Hatred Strike]" : "");
+      const attackDesc = `${attackerName} struck ${targetName}'s ${hitPartName} with ${usedLimbName}${intentLabel} at [X: ${ent.x}, Y: ${ent.y}]!`;
+
+      target._lastAttacker = {
+        id: ent.id,
+        name: attackerName,
+        species: ent.properties.species || "unknown",
+        tick: currentTick,
+        time: Date.now()
+      };
+
+      // 4. Record indexed ATTACK event (Only for conscious/living beings, never for trees or flora)
+      const targetIsFloraOrInanimate = !target.properties.brain || !target.properties.life || target.properties.photosynthesis || target.properties.deep_root || target.properties.species === "oak" || target.properties.species === "willow" || target.properties.species === "pine" || target.properties.species === "tree" || target.properties.species === "cactus";
+      if (!targetIsFloraOrInanimate) {
+        recordWorldEvent({
+          type: "ATTACK",
+          primaryEntityId: ent.id,
+          secondaryEntityId: target.id,
+          location: { x: ent.x, y: ent.y },
+          description: attackDesc,
+          tick: currentTick,
+          timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+          metadata: { attackerName, targetName, usedLimbName, hitPartName, netDamage, absorbed: absorbedDamage, motive: targetIsHate ? "hatred" : (targetIsHunger ? "hunger" : "combat") }
+        });
+      }
+
+      // 5. Affinity Dynamics upon Attack
+      if (target.properties.brain) {
+        if (!target.properties.brain.affinities) target.properties.brain.affinities = {};
+        target.properties.brain.affinities[ent.id] = -100;
+      }
+      if (ent.properties.brain) {
+        if (!ent.properties.brain.affinities) ent.properties.brain.affinities = {};
+        if (targetIsHate) {
+          ent.properties.brain.affinities[target.id] = Math.min(-50, (ent.properties.brain.affinities[target.id] || 0) - 50);
+        }
+      }
+
+      // 6. Bystander Reactions
+      if (entities) {
+        for (const spectator of entities) {
+          if (spectator === ent || spectator === target || spectator.destroyed || !spectator.properties.brain) continue;
+
+          const dist = Math.abs(spectator.x - ent.x) + Math.abs(spectator.y - ent.y);
+          const specView = spectator.properties.eye_left?.viewRange || spectator.properties.eye_right?.viewRange || 10;
+          if (dist <= specView) {
+            if (spectator.properties.violent) {
+              const curAff = spectator.properties.brain.affinities?.[ent.id] || 0;
+              spectator.properties.brain.affinities[ent.id] = Math.min(100, curAff + 15);
+            }
+
+            if (spectator.properties.pacifist) {
+              const curAff = spectator.properties.brain.affinities?.[ent.id] || 0;
+              spectator.properties.brain.affinities[ent.id] = Math.max(-100, curAff - 20);
+            }
+
+            if (target.properties.group && spectator.properties.group === target.properties.group) {
+              spectator.properties.brain.affinities[ent.id] = -90;
+            }
+
+            if (ent.properties.group && spectator.properties.group === ent.properties.group && target.properties.group && target.properties.group !== ent.properties.group) {
+              const loveForVictim = spectator.properties.brain?.affinities?.[target.id] || 0;
+              if (loveForVictim >= 85) {
+                const groupName = ent.properties.group.name || "Clan";
+                if (ent.properties.group.members) {
+                  ent.properties.group.members = ent.properties.group.members.filter(id => id !== spectator.id);
+                }
+                delete spectator.properties.group;
+                if (!spectator.properties.brain.affinities) spectator.properties.brain.affinities = {};
+                spectator.properties.brain.affinities[ent.id] = -100;
+
+                tryJoinGroup(spectator, target.properties.group, entities);
+
+                recordWorldEvent({
+                  type: "RELATION",
+                  primaryEntityId: spectator.id,
+                  secondaryEntityId: ent.id,
+                  location: { x: spectator.x, y: spectator.y },
+                  description: `${spectator.properties?.name || "Member"} severed ties with '${groupName}' to defend their friend ${target.properties?.name || "Friend"}!`,
+                  tick: currentTick
+                });
+              }
+            }
+          }
+        }
+      }
+
+      // 7. Factionless Creature Joining Nearby Close Friends' Clan
+      if (!ent.properties.group && ent.properties.brain?.affinities && entities && Math.random() < 0.12) {
+        const nearbyEntities = getEntitiesInRadius(ent.x, ent.y, 8);
+        for (const friend of nearbyEntities) {
+          if (friend !== ent && !friend.destroyed && friend.properties?.group && friend.properties?.brain) {
+            const aff = ent.properties.brain.affinities[friend.id] || 0;
+            const friendAff = friend.properties.brain.affinities?.[ent.id] || 0;
+            if (aff >= 20 || friendAff >= 20) {
+              const joined = tryJoinGroup(ent, friend.properties.group, entities, friend);
+              if (joined) break;
+            }
+          }
+        }
+      }
+    }
+  };
+}
+
+/**
+ * High-Performance Local A* Pathfinding (up to 24 tiles distance)
+ * Handles terrain costs, walls, and locked/open doors with O(1) node lookups.
+ */
+export function findPathAStarLocal(startX, startY, targetX, targetY, world, ent, maxNodes = 120, maxDist = 24) {
+  if (!world) return null;
+  const dist = Math.abs(targetX - startX) + Math.abs(targetY - startY);
+  if (dist === 0) return [];
+  if (dist > maxDist) {
+    const ratio = maxDist / dist;
+    targetX = startX + Math.round((targetX - startX) * ratio);
+    targetY = startY + Math.round((targetY - startY) * ratio);
+  }
+
+  const mapW = world.width || 512;
+  const mapH = world.height || 512;
+  const isFlying = !!ent?.properties?.flying || ent?.properties?.wings?.flying === true;
+  const isAquatic = !!ent?.properties?.aquatic;
+  const isTerrestrial = !!ent?.properties?.terrestrial || (!isAquatic && !isFlying);
+
+  function toKey(x, y) { return (x << 16) | (y & 0xffff); }
+
+  const startKey = toKey(startX, startY);
+  const openMap = new Map();
+  const openArray = [{ x: startX, y: startY, g: 0, f: dist, parent: null }];
+  openMap.set(startKey, openArray[0]);
+
+  const closedSet = new Set();
+  const gScores = new Map();
+  gScores.set(startKey, 0);
+
+  let iterations = 0;
+  let closestNode = openArray[0];
+  let minH = dist;
+
+  while (openArray.length > 0 && iterations < maxNodes) {
+    iterations++;
+
+    let bestIdx = 0;
+    for (let i = 1; i < openArray.length; i++) {
+      if (openArray[i].f < openArray[bestIdx].f) bestIdx = i;
+    }
+    const current = openArray[bestIdx];
+    openArray[bestIdx] = openArray[openArray.length - 1];
+    openArray.pop();
+
+    const curKey = toKey(current.x, current.y);
+    openMap.delete(curKey);
+
+    if (current.x === targetX && current.y === targetY) {
+      const path = [];
+      let curr = current;
+      while (curr.parent) {
+        path.push({ x: curr.x, y: curr.y });
+        curr = curr.parent;
+      }
+      path.reverse();
+      return path;
+    }
+
+    closedSet.add(curKey);
+
+    const h = Math.abs(targetX - current.x) + Math.abs(targetY - current.y);
+    if (h < minH) {
+      minH = h;
+      closestNode = current;
+    }
+
+    const neighbors = [
+      { x: current.x + 1, y: current.y },
+      { x: current.x - 1, y: current.y },
+      { x: current.x, y: current.y + 1 },
+      { x: current.x, y: current.y - 1 }
+    ];
+
+    for (let i = 0; i < 4; i++) {
+      const nb = neighbors[i];
+      const nx = nb.x;
+      const ny = nb.y;
+      if (nx < 0 || nx >= mapW || ny < 0 || ny >= mapH) continue;
+
+      const nbKey = toKey(nx, ny);
+      if (closedSet.has(nbKey)) continue;
+
+      const tTile = world.getTile(nx, ny);
+      if (tTile === 5) continue; // Unwalkable deep mountain
+
+      let stepCost = 1.0;
+      if (tTile === 2) {
+        if (isFlying) stepCost = 1.0;
+        else if (isAquatic) stepCost = 0.8;
+        else stepCost = 4.0;
+      } else if (isAquatic && !isTerrestrial && !isFlying) {
+        stepCost = 4.0;
+      }
+
+      // Check structure collision (walls & doors)
+      if (globalWallCoords.has(`${nx},${ny}`)) {
+        const occ = getEntityAtTile(nx, ny);
+        if (occ && occ.properties.structure) {
+          if (occ.properties.door) {
+            const door = occ.properties.door;
+            if (door.isOpen || !door.owners || door.owners.length === 0 || (ent && door.owners.includes(ent.id))) {
+              stepCost += 1.2;
+            } else {
+              continue; // Locked door
+            }
+          } else {
+            continue; // Solid wall
+          }
+        }
+      }
+
+      const tentativeG = current.g + stepCost;
+      const existingG = gScores.get(nbKey);
+
+      if (existingG === undefined || tentativeG < existingG) {
+        gScores.set(nbKey, tentativeG);
+        const neighborH = Math.abs(targetX - nx) + Math.abs(targetY - ny);
+        const neighborNode = {
+          x: nx,
+          y: ny,
+          g: tentativeG,
+          f: tentativeG + neighborH * 1.05,
+          parent: current
+        };
+
+        const existingNode = openMap.get(nbKey);
+        if (existingNode) {
+          existingNode.g = tentativeG;
+          existingNode.f = neighborNode.f;
+          existingNode.parent = current;
+        } else {
+          openMap.set(nbKey, neighborNode);
+          openArray.push(neighborNode);
+        }
+      }
+    }
+  }
+
+  if (closestNode && closestNode.parent) {
+    const path = [];
+    let curr = closestNode;
+    while (curr.parent) {
+      path.push({ x: curr.x, y: curr.y });
+      curr = curr.parent;
+    }
+    path.reverse();
+    return path.length > 0 ? path : null;
+  }
+
+  return null;
+}
+
+/**
+ * Evaluates the current state and urgent shortages of a Clan,
+ * dynamically assigning the most appropriate profession roles to living members.
+ */
+export function evaluateAndAssignClanRoles(group, entities, world) {
+  if (!group || !entities) return;
+
+  const livingMembers = (group.members || []).map(id => {
+    const e = getEntityById(id);
+    return (e && !e.destroyed && e.properties.life) ? e : null;
+  }).filter(Boolean);
+
+  if (livingMembers.length === 0) return;
+
+  // 1. Analyze Food Stockpile (Storage + Ground in claimed zones)
+  let foodCount = (group.storage || []).filter(it => it === "meat" || it === "fruit" || it === "food").length;
+  let stoneCount = (group.storage || []).filter(it => it === "stone").length;
+  let woodCount = (group.storage || []).filter(it => it === "wood").length;
+
+  for (const zk of group.claimedZones || []) {
+    const zp = zk.includes("_") ? zk.split("_") : zk.split(",");
+    const zx = parseInt(zp[0], 10);
+    const zy = parseInt(zp[1], 10);
+    const zoneEntities = getEntitiesInRadius(zx * 8 + 4, zy * 8 + 4, 6);
+    for (const e of zoneEntities) {
+      if (!e.destroyed) {
+        if (e.properties.edible) foodCount++;
+        if (e.properties.resourceType === "stone") stoneCount++;
+        if (e.properties.resourceType === "wood") woodCount++;
+      }
+    }
+  }
+
+  // 2. Analyze Defensive Perimeter & Housing Needs
+  const blueprint = getClanBlueprintTiles(group);
+  let unbuiltCount = 0;
+  for (const bp of blueprint) {
+    if (bp.type === "warehouse") {
+      const wh = getEntityAtTileByProp(bp.x, bp.y, "warehouse");
+      if (!wh || !wh.properties.warehouse?.isCompleted) unbuiltCount++;
+    } else if (bp.type === "campfire") {
+      const cf = getEntityAtTileByProp(bp.x, bp.y, "campfire");
+      if (!cf || cf.isConstructed === false) unbuiltCount++;
+    } else if (bp.type === "well") {
+      const wl = getEntityAtTileByProp(bp.x, bp.y, "well");
+      if (!wl || !wl.properties.well?.isCompleted) unbuiltCount++;
+    } else if (bp.type === "gate" || bp.type === "door") {
+      const hasDoor = !!getEntityAtTileByProp(bp.x, bp.y, "door");
+      if (!hasDoor) unbuiltCount++;
+    } else if (bp.type === "house") {
+      const h = getEntityAtTileByProp(bp.x, bp.y, "house");
+      if (!h || !h.properties.house?.isCompleted) unbuiltCount++;
+    } else {
+      const hasWall = !!getEntityAtTileByProp(bp.x, bp.y, "structure");
+      if (!hasWall) unbuiltCount++;
+    }
+  }
+
+  // 3. Analyze Threats (Enemies / active wars / predators nearby)
+  let threatLevel = (group.wars && group.wars.length > 0) ? 2 : 0;
+  const firstZone = group.claimedZones?.[0] || "32_32";
+  const parts = firstZone.includes("_") ? firstZone.split("_") : firstZone.split(",");
+  const baseZx = parseInt(parts[0], 10) || 32;
+  const baseZy = parseInt(parts[1], 10) || 32;
+  const homeBaseX = baseZx * 8 + 4;
+  const homeBaseY = baseZy * 8 + 4;
+
+  const nearbyThreats = getEntitiesInRadius(homeBaseX, homeBaseY, 24).filter(e =>
+    e && !e.destroyed && e.properties.life && (!e.properties.group || e.properties.group.id !== group.id) &&
+    (e.properties.violent || (group.wars && group.wars.includes(e.properties.group?.id)))
+  );
+  if (nearbyThreats.length > 0) threatLevel += nearbyThreats.length;
+
+  // 4. Determine Dynamic Role Quotas with Flexible Multi-Role Support
+  const totalPop = livingMembers.length;
+
+  // Small group (<= 3 members) -> Everyone is a Pioneer / Multi-Role Generalist
+  if (totalPop <= 3) {
+    for (const m of livingMembers) {
+      m.properties.role = (m.id === group.leaderId) ? "Leader" : "Pioneer";
+    }
+    return;
+  }
+
+  // Larger groups (4+ members) -> Dynamic role distribution with fallbacks
+  let guardsNeeded = threatLevel > 0 ? Math.min(Math.ceil(totalPop * 0.35), threatLevel + 1) : (totalPop >= 6 ? 1 : 0);
+  let farmersNeeded = foodCount < totalPop * 2 ? Math.max(1, Math.ceil(totalPop * 0.30)) : 1;
+  let buildersNeeded = unbuiltCount > 0 ? Math.max(1, Math.ceil(totalPop * 0.35)) : 1;
+  let foragersNeeded = (stoneCount + woodCount < 8) ? Math.max(1, Math.ceil(totalPop * 0.25)) : 1;
+
+  for (const m of livingMembers) {
+    if (m.id === group.leaderId) {
+      m.properties.role = "Leader";
+      continue;
+    }
+
+    const hasWeapon = (m.properties.arm_left?.heldItem?.attackBonus > 8 || m.properties.arm_right?.heldItem?.attackBonus > 8);
+    const isViolent = !!m.properties.violent || (m.properties.brain?.personality?.aggression || 0) > 0.3;
+
+    if (threatLevel > 0 && guardsNeeded > 0 && (hasWeapon || isViolent)) {
+      m.properties.role = "Guard";
+      guardsNeeded--;
+    } else if (unbuiltCount > 0 && buildersNeeded > 0) {
+      m.properties.role = "Builder";
+      buildersNeeded--;
+    } else if (farmersNeeded > 0) {
+      m.properties.role = (m.properties.species === "orc" || isViolent) ? "Hunter" : "Farmer";
+      farmersNeeded--;
+    } else if (foragersNeeded > 0) {
+      m.properties.role = "Forager";
+      foragersNeeded--;
+    } else {
+      m.properties.role = "Crafter";
+    }
+  }
+}
+
+/**
+ * Locomotion / Motor Behavior (Intelligent Navigation: Species Agility, Memory, Hunger, Thirst, Predation, Wandering)
+ */
+export function createLocomotionProp() {
+  return {
+    stepTimer: 0,
+    effect(ent, dt, world, entities) {
+      if (!ent.properties.brain || ent.destroyed) return;
+
+      const isFlying = !!ent.properties.flying || ent.properties.wings?.flying === true;
+      const isAquatic = !!ent.properties.aquatic;
+      const isTerrestrial = !!ent.properties.terrestrial || (!isAquatic && !isFlying);
+
+      // Active Drinking State: creature pauses to drink and replenish bladder
+      if (ent._drinkingTimer && ent._drinkingTimer > 0) {
+        ent._drinkingTimer -= dt;
+        if (ent.properties.bladder) {
+          ent.properties.bladder.water = Math.min(ent.properties.bladder.maxWater, ent.properties.bladder.water + dt * 350);
+        }
+        ent.emote = 2; // Happy / Drinking satisfaction
+        if (!ent.properties.bladder || ent.properties.bladder.water >= ent.properties.bladder.maxWater || ent._drinkingTimer <= 0) {
+          ent._drinkingTimer = 0;
+          ent._waterGoal = null;
+        }
+        return; // Halt movement while actively drinking
+      }
+
+      let totalLegPower = 0;
+      let legCount = 0;
+      for (const [key, prop] of Object.entries(ent.properties)) {
+        if ((key.startsWith("leg") || key.startsWith("paw")) && prop && prop.condition !== undefined) {
+          totalLegPower += (prop.quality * (prop.condition / prop.maxCondition));
+          legCount++;
+        }
+      }
+
+      if (!isFlying && !isAquatic && (legCount === 0 || totalLegPower <= 0.05)) return; // Paralyzed walker
+
+      const currentTile = world ? world.getTile(ent.x, ent.y) : 0;
+      const inWater = currentTile === 2;
+
+      // Sleeping creatures cannot move and remain helpless while resting
+      if (ent.properties.life?.isSleeping) return;
+
+      // Species-specific Locomotion Speed:
+      const species = ent.properties.species || "human";
+      let speciesSpeed = SPECIES_SPEED_MULTIPLIERS[species] || 1.0;
+      if (species === "serpent") {
+        speciesSpeed = inWater ? 1.40 : 0.55;
+      }
+      if (ent.properties.locomotion?.speedBonus) {
+        speciesSpeed *= ent.properties.locomotion.speedBonus;
+      }
+
+      const waterRatio = ent.properties.bladder ? (ent.properties.bladder.water / ent.properties.bladder.maxWater) : 1.0;
+      let speedFactor = (isFlying ? 2.2 : (isAquatic && legCount === 0 ? 1.6 : (totalLegPower / Math.max(1, legCount)))) * speciesSpeed;
+      if (waterRatio <= 0.15) {
+        speedFactor *= 0.65; // Sluggish / fatigued when severely dehydrated
+      }
+      const moveInterval = Math.max(0.10, 0.85 / Math.max(0.1, speedFactor));
+
+      this.stepTimer = (this.stepTimer || 0) + dt;
+      if (this.stepTimer < moveInterval) return;
+      this.stepTimer = 0;
+
+      const energyRatio = ent.properties.life ? (ent.properties.life.energy / ent.properties.life.max) : 1.0;
+      const viewRange = ent.properties.eye_left?.viewRange || ent.properties.eye_right?.viewRange || 10;
+
+      let chosenDx = 0;
+      let chosenDy = 0;
+      let hasIntention = false;
+      let targetInWater = false;
+      let isFleeingHostile = false;
+
+      // -----------------------------------------------------------------------
+      // Priority 0: Terrestrial Creature Stranded in Water -> Escape to Dry Land!
+      // -----------------------------------------------------------------------
+      if (isTerrestrial && !isAquatic && !isFlying && inWater && world) {
+        const landTarget = findNearestLandTile(world, ent.x, ent.y, 40);
+        if (landTarget) {
+          chosenDx = Math.sign(landTarget.x - ent.x);
+          chosenDy = Math.sign(landTarget.y - ent.y);
+          hasIntention = true;
+          ent._navGoal = null;
+          ent._taskGoal = null;
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // Priority 1: Fatigue & Bedtime (Night time with house or critical exhaustion <= 15%)
+      // -----------------------------------------------------------------------
+      const isNightLoco = world?.clock ? (world.clock.hour >= 21 || world.clock.hour < 5) : false;
+      const isTiredLoco = energyRatio <= 0.15 || (isNightLoco && energyRatio <= 0.60);
+
+      if (!hasIntention && isTiredLoco && entities) {
+        const ownHouse = getOwnHouse(ent.id, entities);
+        if (ownHouse) {
+          const distToHouse = Math.abs(ownHouse.x - ent.x) + Math.abs(ownHouse.y - ent.y);
+          if (distToHouse > 0) {
+            chosenDx = Math.sign(ownHouse.x - ent.x);
+            chosenDy = Math.sign(ownHouse.y - ent.y);
+            hasIntention = true;
+            ent._navGoal = null;
+            ent._taskGoal = null;
+          } else {
+            // Arrived home: go to sleep safely!
+            ent.properties.life.isSleeping = true;
+            ent.emote = 8; // Emote_Sleeping.png
+            return;
+          }
+        } else if (energyRatio <= 0.15 || isNightLoco) {
+          // Outdoors rest (settlers without house yet or wild animals)
+          ent.properties.life.isSleeping = true;
+          ent.emote = 8; // Emote_Sleeping.png
+          return;
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // Priority 1.5: Pacifist / Hostile Escape (Flee towards home or away from threats)
+      // -----------------------------------------------------------------------
+      if (!hasIntention && ent.properties.pacifist) {
+        let nearestHostile = null;
+        let minThreatDist = 999;
+        const nearbyHostiles = getEntitiesInRadius(ent.x, ent.y, viewRange);
+
+        for (const other of nearbyHostiles) {
+          if (other !== ent && !other.destroyed && other.properties.life) {
+            const aff = ent.properties.brain?.affinities?.[other.id] ?? 0;
+            const isAggro = other.properties.violent || (other.properties.brain?.personality?.aggression || 0) > 0.4 || aff < -10;
+            if (isAggro) {
+              const d = Math.abs(other.x - ent.x) + Math.abs(other.y - ent.y);
+              if (d <= viewRange && d < minThreatDist) {
+                minThreatDist = d;
+                nearestHostile = other;
+              }
+            }
+          }
+        }
+
+        if (nearestHostile) {
+          const ownHouse = entities?.find(e => !e.destroyed && e.properties.house?.isCompleted && (e.properties.house.ownerId === ent.id || e.properties.house.partnerId === ent.id));
+          if (ownHouse) {
+            chosenDx = Math.sign(ownHouse.x - ent.x);
+            chosenDy = Math.sign(ownHouse.y - ent.y);
+          } else {
+            chosenDx = -Math.sign(nearestHostile.x - ent.x);
+            chosenDy = -Math.sign(nearestHostile.y - ent.y);
+          }
+          hasIntention = true;
+          isFleeingHostile = true;
+          ent._navGoal = null;
+          ent._taskGoal = null;
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // Priority 2: Secured Severed Limb / Meat Consumption & Seclusion
+      // -----------------------------------------------------------------------
+      // If creature secured a severed limb from predation, move to eat it on spot or retreat safely
+      if (!hasIntention && ent._huntingLimbTarget && !ent._huntingLimbTarget.destroyed) {
+        const limb = ent._huntingLimbTarget;
+        const ldist = Math.abs(limb.x - ent.x) + Math.abs(limb.y - ent.y);
+
+        if (ldist <= 1) {
+          // Reached the severed limb! Ingest or feed on it
+          if (ent.properties.stomach) {
+            ent.properties.stomach.items.push({
+              name: limb.properties.name,
+              nutrition: limb.properties.edible?.nutrition || 1000,
+              foodType: "meat",
+              totalTurns: 20,
+              remainingTurns: 20
+            });
+            limb.destroyed = true;
+            ent._huntingLimbTarget = null;
+            ent.emote = 2; // Happy
+          }
+        } else {
+          chosenDx = Math.sign(limb.x - ent.x);
+          chosenDy = Math.sign(limb.y - ent.y);
+          hasIntention = true;
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // Priority 3: Food Hauling Delivery (Return harvested meat/fruit to clan stockpile)
+      // -----------------------------------------------------------------------
+      const isCarryingFoodHaul = isCarryingItem(ent, "meat") || isCarryingItem(ent, "fruit");
+      if (!hasIntention && isCarryingFoodHaul && ent.properties.group && energyRatio > 0.35 && waterRatio > 0.25) {
+        const group = ent.properties.group;
+        const firstZone = group.claimedZones?.[0] || "32_32";
+        const parts = firstZone.includes("_") ? firstZone.split("_") : firstZone.split(",");
+        const baseZx = parseInt(parts[0], 10) || 32;
+        const baseZy = parseInt(parts[1], 10) || 32;
+        const homeBaseX = baseZx * 8 + 4;
+        const homeBaseY = baseZy * 8 + 4;
+
+        chosenDx = Math.sign(homeBaseX - ent.x);
+        chosenDy = Math.sign(homeBaseY - ent.y);
+        hasIntention = true;
+      }
+
+      // -----------------------------------------------------------------------
+      // Priority 3.5: Active Navigation Intent Goal (Explicit Actionable Target)
+      // -----------------------------------------------------------------------
+      if (!hasIntention && ent._navGoal) {
+        const goal = ent._navGoal;
+        goal.ttl = (goal.ttl || 30) - 1;
+        const gdist = Math.abs(goal.x - ent.x) + Math.abs(goal.y - ent.y);
+        if (goal.ttl <= 0 || gdist <= 1) {
+          ent._navGoal = null;
+        } else {
+          chosenDx = Math.sign(goal.x - ent.x);
+          chosenDy = Math.sign(goal.y - ent.y);
+          hasIntention = true;
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // Priority 4: Thirst & Hydration (Preventive at <= 50%, Urgent at <= 25%)
+      // -----------------------------------------------------------------------
+      if (!hasIntention && waterRatio <= 0.50 && world) {
+        let isNearWaterSource = false;
+        
+        // 1. Check adjacent water tiles
+        for (const off of [{ dx: 0, dy: 0 }, { dx: 1, dy: 0 }, { dx: -1, dy: 0 }, { dx: 0, dy: 1 }, { dx: 0, dy: -1 }]) {
+          if (world.getTile(ent.x + off.dx, ent.y + off.dy) === 2) {
+            isNearWaterSource = true;
+            break;
+          }
+        }
+
+        // 2. Check adjacent completed wells
+        if (!isNearWaterSource && entities) {
+          for (const e of entities) {
+            if (!e.destroyed && (e.properties?.well?.isCompleted || e.properties?.isWell) && (Math.abs(e.x - ent.x) + Math.abs(e.y - ent.y) <= 1)) {
+              isNearWaterSource = true;
+              break;
+            }
+          }
+        }
+
+        if (isNearWaterSource) {
+          // Initiate active drinking action!
+          ent._drinkingTimer = 3.0;
+          ent.emote = 2; // Happy
+          ent._waterGoal = null;
+          return;
+        }
+
+        // Not adjacent yet -> seek nearest well in territory or nearest shore/water tile!
+        if (!ent._waterGoal || Math.abs(ent._waterGoal.x - ent.x) + Math.abs(ent._waterGoal.y - ent.y) > 40) {
+          let bestWell = null;
+          let minWellDist = 999;
+          if (entities) {
+            for (const e of entities) {
+              if (!e.destroyed && (e.properties?.well?.isCompleted || e.properties?.isWell)) {
+                const wd = Math.abs(e.x - ent.x) + Math.abs(e.y - ent.y);
+                if (wd < minWellDist && wd <= 35) {
+                  minWellDist = wd;
+                  bestWell = e;
+                }
+              }
+            }
+          }
+
+          if (bestWell) {
+            ent._waterGoal = { x: bestWell.x, y: bestWell.y };
+          } else {
+            const shoreTarget = isTerrestrial && !isAquatic
+              ? findNearestShoreTile(world, ent.x, ent.y, 40)
+              : findNearestWaterTile(world, ent.x, ent.y, 40);
+            if (shoreTarget) {
+              ent._waterGoal = { x: shoreTarget.x, y: shoreTarget.y };
+            }
+          }
+        }
+
+        if (ent._waterGoal) {
+          chosenDx = Math.sign(ent._waterGoal.x - ent.x);
+          chosenDy = Math.sign(ent._waterGoal.y - ent.y);
+          hasIntention = true;
+        }
+      } else if (waterRatio > 0.65) {
+        ent._waterGoal = null;
+      }
+
+      // -----------------------------------------------------------------------
+      // Priority 5: Hunger (Energy <= 35% or empty stomach with energy <= 45%) -> Seek Food from Environment or Stockpile
+      // -----------------------------------------------------------------------
+      if (!hasIntention && (energyRatio <= 0.35 || (ent.properties.stomach && ent.properties.stomach.items.length === 0 && energyRatio <= 0.45))) {
+        if (ent.properties.group && ent.properties.group.storage && ent.properties.group.storage.some(it => it === "meat" || it === "fruit" || it === "food")) {
+          const firstZone = ent.properties.group.claimedZones?.[0] || "32_32";
+          const parts = firstZone.includes("_") ? firstZone.split("_") : firstZone.split(",");
+          const baseZx = parseInt(parts[0], 10) || 32;
+          const baseZy = parseInt(parts[1], 10) || 32;
+          const homeBaseX = baseZx * 8 + 4;
+          const homeBaseY = baseZy * 8 + 4;
+          chosenDx = Math.sign(homeBaseX - ent.x);
+          chosenDy = Math.sign(homeBaseY - ent.y);
+          hasIntention = true;
+        } else {
+          // Check if current locked food target is still valid
+          let foodTarget = null;
+          if (ent._foodGoalTargetId) {
+            const lFood = getEntityById(ent._foodGoalTargetId);
+            const locked = (lFood && !lFood.destroyed && lFood.properties.edible) ? lFood : null;
+            if (locked && (Math.abs(locked.x - ent.x) + Math.abs(locked.y - ent.y)) <= 55) {
+              foodTarget = locked;
+            } else {
+              ent._foodGoalTargetId = null;
+            }
+          }
+
+          if (!foodTarget) {
+            let highestFoodScore = -Infinity;
+            const nearbyEdibles = getEntitiesInRadius(ent.x, ent.y, 50);
+            for (const item of nearbyEdibles) {
+              if (!item.destroyed && item.properties.edible) {
+                const dist = Math.abs(item.x - ent.x) + Math.abs(item.y - ent.y);
+                let score = 100 - dist * 2;
+                const ed = item.properties.edible;
+
+                if (ed.foodType === "feces" && !ent.properties.scatological) {
+                  if (energyRatio > 0.15) {
+                    score = -9999;
+                  } else {
+                    score -= 300;
+                  }
+                }
+
+                const prefs = ent.properties.brain?.preferences;
+                if (prefs) {
+                  if (prefs.likes.some(l => (l.type === "part" && ed.partKey?.includes(l.value)) || (l.type === "species" && ed.sourceSpecies === l.value))) {
+                    score += 40;
+                  }
+                  if (prefs.dislikes.some(d => (d.type === "part" && ed.partKey?.includes(d.value)) || (d.type === "species" && ed.sourceSpecies === d.value))) {
+                    score -= 30;
+                  }
+                }
+
+                if (score > highestFoodScore) {
+                  highestFoodScore = score;
+                  foodTarget = item;
+                }
+              }
+            }
+            if (foodTarget) {
+              ent._foodGoalTargetId = foodTarget.id;
+            }
+          }
+
+          if (foodTarget) {
+            chosenDx = Math.sign(foodTarget.x - ent.x);
+            chosenDy = Math.sign(foodTarget.y - ent.y);
+            hasIntention = true;
+            if (world && world.getTile(foodTarget.x, foodTarget.y) === 2) {
+              targetInWater = true;
+            }
+          }
+        }
+      } else if (energyRatio > 0.40) {
+        ent._foodGoalTargetId = null;
+      }
+
+      // -----------------------------------------------------------------------
+      // Priority 6: Desperate Hunger Predation (Energy <= 20%) -> Hunt limbs of prey!
+      // -----------------------------------------------------------------------
+      if (!hasIntention && energyRatio <= 0.20) {
+        let bestPrey = null;
+        let highestPreyScore = -Infinity;
+        const nearbyPreyCandidates = getEntitiesInRadius(ent.x, ent.y, viewRange + 6);
+
+        for (const prey of nearbyPreyCandidates) {
+          if (prey !== ent && !prey.destroyed && prey.properties.life) {
+            const dist = Math.abs(prey.x - ent.x) + Math.abs(prey.y - ent.y);
+            const preyAffinity = ent.properties.brain?.affinities?.[prey.id] !== undefined ? ent.properties.brain.affinities[prey.id] : 0;
+            const preyEnergy = prey.properties.life.energy;
+            const preyDefense = (prey.properties.arm_left?.heldItem?.defense || 0) + (prey.properties.arm_right?.heldItem?.defense || 0);
+
+            let preyScore = 150 - (dist * 12) - (preyAffinity * 1.5) - (preyDefense * 2) - (preyEnergy * 0.01);
+            if (preyScore > highestPreyScore) {
+              highestPreyScore = preyScore;
+              bestPrey = prey;
+            }
+          }
+        }
+
+        if (bestPrey) {
+          chosenDx = Math.sign(bestPrey.x - ent.x);
+          chosenDy = Math.sign(bestPrey.y - ent.y);
+          hasIntention = true;
+          if (world && world.getTile(bestPrey.x, bestPrey.y) === 2) {
+            targetInWater = true;
+          }
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // Priority 7: Fluid Group Cooperation & Autonomous Tasks
+      // -----------------------------------------------------------------------
+      if (!hasIntention && ent.properties.group && entities && energyRatio > 0.25) {
+        const group = ent.properties.group;
+        const firstZone = group.claimedZones?.[0] || "32_32";
+        const parts = firstZone.includes("_") ? firstZone.split("_") : firstZone.split(",");
+        const baseZx = parseInt(parts[0], 10) || 32;
+        const baseZy = parseInt(parts[1], 10) || 32;
+        const homeBaseX = baseZx * 8 + 4;
+        const homeBaseY = baseZy * 8 + 4;
+
+        const isCarryingMat = isCarryingItem(ent, "stone") || isCarryingItem(ent, "wood");
+        const isCarryingSeed = isCarryingItem(ent, "seed");
+        const isCarryingMeat = isCarryingItem(ent, "meat");
+        const isCarryingFeces = isCarryingItem(ent, "feces");
+        let hasUnbuiltStruct = false;
+
+        // 0. Active War: Intercept and attack enemy clan members within range!
+        if (group.wars && group.wars.length > 0) {
+          let nearestEnemy = null;
+          let minEnemyDist = 9999;
+          const nearbyEnemies = getEntitiesInRadius(ent.x, ent.y, viewRange + 12);
+          for (const other of nearbyEnemies) {
+            if (other !== ent && !other.destroyed && other.properties.life && other.properties.group && group.wars.includes(other.properties.group.id)) {
+              const edist = Math.abs(other.x - ent.x) + Math.abs(other.y - ent.y);
+              if (edist < minEnemyDist) {
+                minEnemyDist = edist;
+                nearestEnemy = other;
+              }
+            }
+          }
+          if (nearestEnemy) {
+            chosenDx = Math.sign(nearestEnemy.x - ent.x);
+            chosenDy = Math.sign(nearestEnemy.y - ent.y);
+            hasIntention = true;
+          }
+        }
+
+        // 1. If carrying seed: cultivate and plant inside territory with spacing
+        if (!hasIntention && isCarryingSeed) {
+          let targetPlot = null;
+          for (let r = 1; r <= 10; r++) {
+            for (let dy = -r; dy <= r; dy++) {
+              for (let dx = -r; dx <= r; dx++) {
+                if (Math.abs(dx) !== r && Math.abs(dy) !== r) continue;
+                const px = ent.x + dx;
+                const py = ent.y + dy;
+                if (isTileInClaimedZones(px, py, group.claimedZones) && isLandTile(px, py) && !isRoadTile(px, py) && !isAdjacentToSnapPoint(px, py, group)) {
+                  targetPlot = { x: px, y: py };
+                  break;
+                }
+              }
+              if (targetPlot) break;
+            }
+            if (targetPlot) break;
+          }
+
+          if (targetPlot) {
+            chosenDx = Math.sign(targetPlot.x - ent.x);
+            chosenDy = Math.sign(targetPlot.y - ent.y);
+            hasIntention = true;
+          } else {
+            chosenDx = Math.sign(homeBaseX - ent.x);
+            chosenDy = Math.sign(homeBaseY - ent.y);
+            hasIntention = true;
+          }
+        }
+
+        // 2. If carrying building materials (stone or wood): deliver strictly to structures that need that resource!
+        else if (!hasIntention && isCarryingMat) {
+          const blueprint = getClanBlueprintTiles(group);
+          let targetBuild = null;
+          let minBuildDist = 9999;
+
+          let heldResType = null;
+          for (const [k, p] of Object.entries(ent.properties)) {
+            if (k.startsWith("arm") && p && (p.heldItem?.resourceType === "stone" || p.heldItem?.resourceType === "wood" || p.heldItem?.resourceType === "bone")) {
+              heldResType = p.heldItem.resourceType;
+              break;
+            }
+          }
+
+          const livingClanMembers = (group.members || []).filter(mid => {
+            const m = getEntityById(mid);
+            return m && !m.destroyed;
+          });
+
+          const completedHousesCount = entities.filter(e => !e.destroyed && e.properties.house?.isCompleted && (group.members?.includes(e.properties.house.ownerId) || group.members?.includes(e.properties.house.partnerId))).length;
+          const allMembersHoused = completedHousesCount >= Math.max(1, livingClanMembers.length);
+
+          // Priority 2.0: Warehouse First, Clan Houses Second
+          for (const bp of blueprint) {
+            if (bp.type === "warehouse") {
+              const wh = getEntityAtTileByProp(bp.x, bp.y, "warehouse");
+              let needsThisMat = false;
+              if (!wh) {
+                needsThisMat = true;
+              } else if (!wh.properties.warehouse?.isCompleted) {
+                const w = wh.properties.warehouse;
+                const wCost = w.woodCost ?? 4;
+                const sCost = w.stoneCost ?? 4;
+                if (heldResType === "wood" && (w.woodCurrent || 0) < wCost) needsThisMat = true;
+                if ((heldResType === "stone" || heldResType === "bone") && (w.stoneCurrent || 0) < sCost) needsThisMat = true;
+              }
+
+              if (needsThisMat) {
+                const dist = Math.abs(bp.x - ent.x) + Math.abs(bp.y - ent.y);
+                if (dist < minBuildDist) {
+                  minBuildDist = dist;
+                  targetBuild = { x: bp.x, y: bp.y, type: "warehouse" };
+                }
+              }
+            } else if (bp.type === "campfire") {
+              const cf = getEntityAtTileByProp(bp.x, bp.y, "campfire");
+              let needsThisMat = false;
+              if (!cf) {
+                if (heldResType === "wood") needsThisMat = true;
+              } else if (cf.isConstructed === false) {
+                const wCost = cf.woodCost ?? 3;
+                if (heldResType === "wood" && (cf.woodCurrent || 0) < wCost) needsThisMat = true;
+              }
+
+              if (needsThisMat) {
+                const dist = Math.abs(bp.x - ent.x) + Math.abs(bp.y - ent.y);
+                if (dist < minBuildDist) {
+                  minBuildDist = dist;
+                  targetBuild = { x: bp.x, y: bp.y, type: "campfire" };
+                }
+              }
+            } else if (bp.type === "well") {
+              const wl = getEntityAtTileByProp(bp.x, bp.y, "well");
+              let needsThisMat = false;
+              if (!wl) {
+                needsThisMat = true;
+              } else if (!wl.properties.well?.isCompleted) {
+                const w = wl.properties.well;
+                const wCost = w.woodCost ?? 2;
+                const sCost = w.stoneCost ?? 4;
+                if (heldResType === "wood" && (w.woodCurrent || 0) < wCost) needsThisMat = true;
+                if ((heldResType === "stone" || heldResType === "bone") && (w.stoneCurrent || 0) < sCost) needsThisMat = true;
+              }
+
+              if (needsThisMat) {
+                const dist = Math.abs(bp.x - ent.x) + Math.abs(bp.y - ent.y);
+                if (dist < minBuildDist) {
+                  minBuildDist = dist;
+                  targetBuild = { x: bp.x, y: bp.y, type: "well" };
+                }
+              }
+            } else if (bp.type === "house") {
+              const houseEnt = getEntityAtTileByProp(bp.x, bp.y, "house");
+              let needsThisMat = false;
+              if (!houseEnt) {
+                needsThisMat = true;
+              } else if (!houseEnt.properties.house?.isCompleted) {
+                const h = houseEnt.properties.house;
+                const wCost = h.woodCost ?? 3;
+                const sCost = h.stoneCost ?? 2;
+                const bCost = h.boneCost ?? 0;
+                if (heldResType === "wood" && (h.woodCurrent || 0) < wCost) needsThisMat = true;
+                if (heldResType === "stone" && (h.stoneCurrent || 0) < sCost) needsThisMat = true;
+                if (heldResType === "bone" && (h.boneCurrent || 0) < bCost) needsThisMat = true;
+                if (!needsThisMat && ((h.woodCurrent || 0) < wCost || (h.stoneCurrent || 0) < sCost || (h.boneCurrent || 0) < bCost)) needsThisMat = true;
+              }
+
+              if (needsThisMat) {
+                const dist = Math.abs(bp.x - ent.x) + Math.abs(bp.y - ent.y);
+                const isOwnHouse = bp.ownerId === ent.id;
+                const weightDist = isOwnHouse ? dist * 0.4 : dist;
+                if (weightDist < minBuildDist) {
+                  minBuildDist = weightDist;
+                  targetBuild = { x: bp.x, y: bp.y, type: "house" };
+                }
+              }
+            }
+          }
+
+          // Check any existing unfinished house in territory
+          for (const e of entities) {
+            if (!e.destroyed && e.properties.house && !e.properties.house.isCompleted && isTileInClaimedZones(e.x, e.y, group.claimedZones)) {
+              const h = e.properties.house;
+              const wCost = h.woodCost ?? 3;
+              const sCost = h.stoneCost ?? 2;
+              const bCost = h.boneCost ?? 0;
+              let needsThisMat = false;
+              if (heldResType === "wood" && (h.woodCurrent || 0) < wCost) needsThisMat = true;
+              if (heldResType === "stone" && (h.stoneCurrent || 0) < sCost) needsThisMat = true;
+              if (heldResType === "bone" && (h.boneCurrent || 0) < bCost) needsThisMat = true;
+              if (!needsThisMat && ((h.woodCurrent || 0) < wCost || (h.stoneCurrent || 0) < sCost || (h.boneCurrent || 0) < bCost)) needsThisMat = true;
+
+              if (needsThisMat) {
+                const dist = Math.abs(e.x - ent.x) + Math.abs(e.y - ent.y);
+                const isOwn = (h.ownerId === ent.id || h.partnerId === ent.id);
+                const weightDist = isOwn ? dist * 0.4 : dist;
+                if (weightDist < minBuildDist) {
+                  minBuildDist = weightDist;
+                  targetBuild = { x: e.x, y: e.y, type: "house" };
+                }
+              }
+            }
+          }
+
+          // Priority 2.2: Defensive Walls (Stone only, after all members have completed houses)
+          if (!targetBuild && allMembersHoused && heldResType === "stone") {
+            for (let i = 0; i < blueprint.length; i++) {
+              const bp = blueprint[i];
+              if (bp.type === "wall") {
+                const wallAtTile = globalWallCoords.has(`${bp.x},${bp.y}`);
+                if (!wallAtTile) {
+                  const dist = Math.abs(bp.x - ent.x) + Math.abs(bp.y - ent.y);
+                  if (dist < minBuildDist) {
+                    minBuildDist = dist;
+                    targetBuild = { x: bp.x, y: bp.y, type: "wall" };
+                  }
+                }
+              }
+            }
+          }
+
+          // Priority 2.3: Gates (Wood only, after houses and walls)
+          if (!targetBuild && allMembersHoused && heldResType === "wood") {
+            for (const bp of blueprint) {
+              if (bp.type === "gate" || bp.type === "door") {
+                const hasGate = !!getEntityAtTileByProp(bp.x, bp.y, "door");
+                if (!hasGate) {
+                  const dist = Math.abs(bp.x - ent.x) + Math.abs(bp.y - ent.y);
+                  if (dist < minBuildDist) {
+                    minBuildDist = dist;
+                    targetBuild = { x: bp.x, y: bp.y, type: "gate" };
+                  }
+                }
+              }
+            }
+          }
+
+          if (targetBuild) {
+            ent._buildTarget = { x: targetBuild.x, y: targetBuild.y, type: targetBuild.type, ownerId: targetBuild.ownerId };
+            const buildChebDist = Math.max(Math.abs(targetBuild.x - ent.x), Math.abs(targetBuild.y - ent.y));
+            if (buildChebDist <= 1) {
+              chosenDx = 0;
+              chosenDy = 0;
+              hasIntention = true;
+            } else {
+              chosenDx = Math.sign(targetBuild.x - ent.x);
+              chosenDy = Math.sign(targetBuild.y - ent.y);
+              hasIntention = true;
+            }
+          } else {
+            ent._buildTarget = null;
+            // Held material/item is not needed by any active construction site: haul it to Warehouse/Stockpile!
+            const warehouse = getGroupWarehouse(group, entities);
+            if (warehouse) {
+              chosenDx = Math.sign(warehouse.x - ent.x);
+              chosenDy = Math.sign(warehouse.y - ent.y);
+              hasIntention = true;
+            } else {
+              chosenDx = Math.sign(homeBaseX - ent.x);
+              chosenDy = Math.sign(homeBaseY - ent.y);
+              hasIntention = true;
+            }
+          }
+        }
+
+        // 3. If carrying meat or food: deliver to own house pantry (up to 2 reserves) or clan stockpile
+        else if (!hasIntention && isCarryingMeat) {
+          const ownHouse = getOwnHouse(ent.id, entities);
+          const needsPantryStock = ownHouse && (ownHouse.properties.house.pantry?.length || 0) < 2;
+          if (needsPantryStock) {
+            chosenDx = Math.sign(ownHouse.x - ent.x);
+            chosenDy = Math.sign(ownHouse.y - ent.y);
+          } else {
+            chosenDx = Math.sign(homeBaseX - ent.x);
+            chosenDy = Math.sign(homeBaseY - ent.y);
+          }
+          hasIntention = true;
+        }
+
+        // 4. If carrying feces: haul it outside the clan territory borders to dump!
+        else if (!hasIntention && isCarryingFeces) {
+          if (isTileInClaimedZones(ent.x, ent.y, group.claimedZones)) {
+            chosenDx = Math.sign(ent.x - homeBaseX) || 1;
+            chosenDy = Math.sign(ent.y - homeBaseY) || 1;
+            hasIntention = true;
+          }
+        }
+
+        // 5. If hands are free: role-driven tasks with universal multi-role generalist support
+        else if (!hasIntention) {
+          const myRole = ent.properties.role || "Pioneer";
+          const isPioneer = myRole === "Pioneer";
+          const isFarmer = myRole === "Farmer" || myRole === "Hunter" || isPioneer || myRole === "Leader";
+          const isBuilder = myRole === "Builder" || isPioneer || myRole === "Leader";
+          const isForager = myRole === "Forager" || myRole === "Miner" || isPioneer || myRole === "Leader";
+          const isGuard = myRole === "Guard";
+
+          // Calculate exact resource needs for Houses -> Walls -> Gates
+          const blueprint = getClanBlueprintTiles(group);
+          let totalWoodNeeded = 0;
+          let totalStoneNeeded = 0;
+
+          for (const bp of blueprint) {
+            if (bp.type === "warehouse") {
+              const wh = getEntityAtTileByProp(bp.x, bp.y, "warehouse");
+              if (!wh) { totalWoodNeeded += 4; totalStoneNeeded += 4; }
+              else if (!wh.properties.warehouse?.isCompleted) {
+                const w = wh.properties.warehouse;
+                totalWoodNeeded += Math.max(0, (w.woodCost ?? 4) - (w.woodCurrent || 0));
+                totalStoneNeeded += Math.max(0, (w.stoneCost ?? 4) - (w.stoneCurrent || 0));
+              }
+            } else if (bp.type === "campfire") {
+              const cf = getEntityAtTileByProp(bp.x, bp.y, "campfire");
+              if (!cf) { totalWoodNeeded += 3; }
+              else if (cf.isConstructed === false) {
+                totalWoodNeeded += Math.max(0, (cf.woodCost ?? 3) - (cf.woodCurrent || 0));
+              }
+            } else if (bp.type === "well") {
+              const wl = getEntityAtTileByProp(bp.x, bp.y, "well");
+              if (!wl) { totalWoodNeeded += 2; totalStoneNeeded += 4; }
+              else if (!wl.properties.well?.isCompleted) {
+                const w = wl.properties.well;
+                totalWoodNeeded += Math.max(0, (w.woodCost ?? 2) - (w.woodCurrent || 0));
+                totalStoneNeeded += Math.max(0, (w.stoneCost ?? 4) - (w.stoneCurrent || 0));
+              }
+            } else if (bp.type === "house") {
+              const h = getEntityAtTileByProp(bp.x, bp.y, "house");
+              if (!h) { totalWoodNeeded += 3; totalStoneNeeded += 2; }
+              else if (!h.properties.house?.isCompleted) {
+                const hp = h.properties.house;
+                totalWoodNeeded += Math.max(0, (hp.woodCost ?? 3) - (hp.woodCurrent || 0));
+                totalStoneNeeded += Math.max(0, (hp.stoneCost ?? 2) - (hp.stoneCurrent || 0));
+              }
+            } else if (bp.type === "gate" || bp.type === "door") {
+              const g = getEntityAtTileByProp(bp.x, bp.y, "door");
+              if (!g || !g.isConstructed) totalWoodNeeded += 2;
+            } else if (bp.type === "wall") {
+              const w = getEntityAtTileByProp(bp.x, bp.y, "structure");
+              if (!w || !w.isConstructed) totalStoneNeeded += 2;
+            }
+          }
+
+          const warehouse = getGroupWarehouse(group, entities);
+          const storedWood = (group.storage || []).filter(i => i === "wood").length + (warehouse?.properties?.warehouse?.items?.filter(i => i.resourceType === "wood" || i.name?.includes("Wood"))?.length || 0);
+          const storedStone = (group.storage || []).filter(i => i === "stone").length + (warehouse?.properties?.warehouse?.items?.filter(i => i.resourceType === "stone" || i.name?.includes("Stone"))?.length || 0);
+
+          const looseWoodInTerritory = entities.filter(e => !e.destroyed && e.properties.resourceType === "wood" && isTileInClaimedZones(e.x, e.y, group.claimedZones)).length;
+          const looseStoneInTerritory = entities.filter(e => !e.destroyed && e.properties.resourceType === "stone" && isTileInClaimedZones(e.x, e.y, group.claimedZones)).length;
+
+          const totalAvailableWood = storedWood + looseWoodInTerritory;
+          const totalAvailableStone = storedStone + looseStoneInTerritory;
+
+          const needsWood = (totalAvailableWood < totalWoodNeeded + 2) && (totalAvailableWood < 12);
+          const needsStone = (totalAvailableStone < totalStoneNeeded + 2) && (totalAvailableStone < 12);
+          const hasUnbuiltStruct = totalWoodNeeded > 0 || totalStoneNeeded > 0;
+
+          // --- 5.1 Construction & Resource Gathering (PRIORITY: Complete houses, warehouse & well first!) ---
+          if ((isBuilder || isForager || isPioneer || hasUnbuiltStruct) && !hasIntention && (needsWood || needsStone)) {
+            let nearestLooseMat = null;
+            let minMatDist = 9999;
+
+            // Check if Warehouse already has needed materials stored
+            if (warehouse && warehouse.properties.warehouse?.items) {
+              const whItems = warehouse.properties.warehouse.items;
+              const hasWhMat = whItems.some(i => (needsWood && (i.resourceType === "wood" || i.name?.includes("Wood"))) || (needsStone && (i.resourceType === "stone" || i.resourceType === "bone" || i.name?.includes("Stone"))));
+              if (hasWhMat) {
+                const distToWh = Math.abs(warehouse.x - ent.x) + Math.abs(warehouse.y - ent.y);
+                if (distToWh < minMatDist) {
+                  minMatDist = distToWh;
+                  nearestLooseMat = warehouse;
+                }
+              }
+            }
+
+            const nearbyMats = getEntitiesInRadius(ent.x, ent.y, 50);
+            for (const e of nearbyMats) {
+              if (!e.destroyed) {
+                if ((e.properties.resourceType === "wood" && needsWood) || (e.properties.resourceType === "stone" && needsStone)) {
+                  const dist = Math.abs(e.x - ent.x) + Math.abs(e.y - ent.y);
+                  if (dist < minMatDist) {
+                    minMatDist = dist;
+                    nearestLooseMat = e;
+                  }
+                }
+              }
+            }
+
+            if (nearestLooseMat) {
+              chosenDx = Math.sign(nearestLooseMat.x - ent.x);
+              chosenDy = Math.sign(nearestLooseMat.y - ent.y);
+              hasIntention = true;
+            } else if (needsStone && (!needsWood || ent.id % 2 === 0) && world) {
+              // Mining stone
+              const currentTile = world.getTile(ent.x, ent.y);
+              let adjacentStone = (currentTile === 4 || currentTile === 1);
+              if (!adjacentStone) {
+                for (const off of [{dx:1,dy:0}, {dx:-1,dy:0}, {dx:0,dy:1}, {dx:0,dy:-1}, {dx:1,dy:1}, {dx:1,dy:-1}, {dx:-1,dy:1}, {dx:-1,dy:-1}]) {
+                  const at = world.getTile(ent.x + off.dx, ent.y + off.dy);
+                  if (at === 4 || at === 1) {
+                    adjacentStone = true;
+                    break;
+                  }
+                }
+              }
+
+              if (adjacentStone) {
+                chosenDx = 0;
+                chosenDy = 0;
+                hasIntention = true;
+                ent._taskGoal = null;
+              } else {
+                let targetStone = null;
+                if (ent._taskGoal && ent._taskGoal.type === "mine_stone") {
+                  const t = world.getTile(ent._taskGoal.x, ent._taskGoal.y);
+                  if (t === 4 || t === 1) {
+                    targetStone = { x: ent._taskGoal.x, y: ent._taskGoal.y };
+                  } else {
+                    ent._taskGoal = null;
+                  }
+                }
+
+                if (!targetStone) {
+                  let minDist = 9999;
+                  for (let r = 1; r <= 35; r++) {
+                    for (let dy = -r; dy <= r; dy++) {
+                      for (let dx = -r; dx <= r; dx++) {
+                        if (Math.abs(dx) !== r && Math.abs(dy) !== r) continue;
+                        const tx = ent.x + dx;
+                        const ty = ent.y + dy;
+                        if (tx >= 0 && tx < (world.width || 512) && ty >= 0 && ty < (world.height || 512)) {
+                          const t = world.getTile(tx, ty);
+                          if (t === 4 || t === 1) {
+                            const dist = Math.abs(dx) + Math.abs(dy);
+                            if (dist < minDist) {
+                              minDist = dist;
+                              targetStone = { x: tx, y: ty };
+                            }
+                          }
+                        }
+                      }
+                    }
+                    if (targetStone) break;
+                  }
+                  if (targetStone) {
+                    ent._taskGoal = { type: "mine_stone", x: targetStone.x, y: targetStone.y };
+                  }
+                }
+
+                if (targetStone) {
+                  chosenDx = Math.sign(targetStone.x - ent.x);
+                  chosenDy = Math.sign(targetStone.y - ent.y);
+                  hasIntention = true;
+                }
+              }
+            } else if (needsWood) {
+              // Felling wild trees (Strict: only when wood is genuinely needed)
+              const trees = getEntitiesInRadius(ent.x, ent.y, 35).filter(e => !e.destroyed && (e.properties.photosynthesis || e.properties.deep_root || e.properties.species === "oak" || e.properties.species === "willow" || e.properties.species === "pine" || e.properties.species === "tree"));
+              let nearbyTree = trees.find(t => !isTileInClaimedZones(t.x, t.y, group.claimedZones)) || trees[0];
+
+              if (nearbyTree) {
+                chosenDx = Math.sign(nearbyTree.x - ent.x);
+                chosenDy = Math.sign(nearbyTree.y - ent.y);
+                hasIntention = true;
+              }
+            }
+          }
+
+          // --- 5.2 Territory Ground Cleaning & Hauling to Warehouse/Stockpile (ALL SETTLERS: Leaders, Crafters, Scholars, Explorers, Farmers, Builders) ---
+          if (!hasIntention) {
+            const looseGroundItems = getEntitiesInRadius(ent.x, ent.y, 40).filter(e =>
+              !e.destroyed &&
+              !e.properties.photosynthesis &&
+              !e.properties.deep_root &&
+              !e.properties.structure &&
+              !e.properties.house &&
+              !e.properties.door &&
+              !e.properties.life &&
+              !e.properties.torch &&
+              !e.properties.campfire &&
+              isTileInClaimedZones(e.x, e.y, group.claimedZones) &&
+              (!!e.properties.edible || !!e.properties.resourceType || !!e.properties.germination || e.properties.species === "item" || !!e.properties.attackBonus || !!e.properties.isWeapon || !!e.properties.artifact)
+            );
+            if (looseGroundItems.length > 0) {
+              let closestItem = null;
+              let minItemDist = 9999;
+              for (const it of looseGroundItems) {
+                const idist = Math.abs(it.x - ent.x) + Math.abs(it.y - ent.y);
+                if (idist < minItemDist) {
+                  minItemDist = idist;
+                  closestItem = it;
+                }
+              }
+              if (closestItem) {
+                chosenDx = Math.sign(closestItem.x - ent.x);
+                chosenDy = Math.sign(closestItem.y - ent.y);
+                hasIntention = true;
+              }
+            }
+          }
+
+          // --- 5.3 Road & Street Construction (When no loose items clutter territory) ---
+          const allGroups = world?.groups || (activeWorld?.groups || []);
+          const roadBlueprints = getClanRoadBlueprints(group, allGroups);
+          const unbuiltRoads = roadBlueprints.filter(bp => !isRoadTile(bp.x, bp.y));
+
+          if (unbuiltRoads.length > 0 && !hasIntention && (isBuilder || isPioneer || (myRole === "Leader") || !hasUnbuiltStruct)) {
+            let closestRoad = null;
+            let minRDist = 9999;
+            for (const rbp of unbuiltRoads) {
+              const rd = Math.abs(rbp.x - ent.x) + Math.abs(rbp.y - ent.y);
+              if (rd < minRDist) {
+                minRDist = rd;
+                closestRoad = rbp;
+              }
+            }
+
+            if (closestRoad) {
+              if (minRDist <= 1) {
+                const roadEnt = createRoadEntity(closestRoad.x, closestRoad.y, closestRoad.groupId ? group : null, closestRoad.isSnapPoint);
+                entities.push(roadEnt);
+                registerEntitySpatial(roadEnt);
+                ent.emote = 2;
+                chosenDx = 0;
+                chosenDy = 0;
+                hasIntention = true;
+              } else {
+                chosenDx = Math.sign(closestRoad.x - ent.x);
+                chosenDy = Math.sign(closestRoad.y - ent.y);
+                hasIntention = true;
+              }
+            }
+          }
+
+          // --- 5.4 Guard Patrol Duty ---
+          if (isGuard && !hasIntention) {
+            const distToBase = Math.abs(ent.x - homeBaseX) + Math.abs(ent.y - homeBaseY);
+            if (distToBase > 14) {
+              chosenDx = Math.sign(homeBaseX - ent.x);
+              chosenDy = Math.sign(homeBaseY - ent.y);
+              hasIntention = true;
+            }
+          }
+
+          // --- 5.5 Agriculture / Farming (Farmers, Pioneers, Foragers, Leaders, and Free Settlers) ---
+          if ((isFarmer || (!hasUnbuiltStruct && (isForager || isPioneer || energyRatio > 0.40))) && !hasIntention) {
+            let seedTarget = null;
+            if (ent._taskGoal && ent._taskGoal.type === "get_seed") {
+              const lSeed = getEntityById(ent._taskGoal.id);
+              const lockedSeed = (lSeed && !lSeed.destroyed && !lSeed.properties.photosynthesis && !lSeed.properties.deep_root) ? lSeed : null;
+              if (lockedSeed) {
+                seedTarget = lockedSeed;
+              } else {
+                ent._taskGoal = null;
+              }
+            }
+
+            if (!seedTarget) {
+              let minSeedDist = 9999;
+              const nearbySeedCandidates = getEntitiesInRadius(ent.x, ent.y, 45);
+              for (const e of nearbySeedCandidates) {
+                if (!e.destroyed && !e.properties.photosynthesis && !e.properties.deep_root && (e.properties.germination || e.properties.resourceType === "seed" || e.properties.name?.includes("Seed") || e.properties.name?.includes("Semente") || (e.properties.edible?.foodType === "fruit" && e.properties.edible.seed))) {
+                  const sdist = Math.abs(e.x - ent.x) + Math.abs(e.y - ent.y);
+                  if (sdist < minSeedDist) {
+                    minSeedDist = sdist;
+                    seedTarget = e;
+                  }
+                }
+              }
+              if (seedTarget) {
+                ent._taskGoal = { type: "get_seed", id: seedTarget.id };
+              }
+            }
+
+            if (seedTarget) {
+              chosenDx = Math.sign(seedTarget.x - ent.x);
+              chosenDy = Math.sign(seedTarget.y - ent.y);
+              hasIntention = true;
+            }
+          }
+
+          // --- 5.6 Sanitation: Clean Feces Inside Territory ---
+          if (!hasIntention && energyRatio > 0.40) {
+            let fecesTarget = null;
+            if (ent._taskGoal && ent._taskGoal.type === "clean_feces") {
+              const lFeces = getEntityById(ent._taskGoal.id);
+              const lockedFeces = (lFeces && !lFeces.destroyed) ? lFeces : null;
+              if (lockedFeces && isTileInClaimedZones(lockedFeces.x, lockedFeces.y, group.claimedZones)) {
+                fecesTarget = lockedFeces;
+              } else {
+                ent._taskGoal = null;
+              }
+            }
+
+            if (!fecesTarget) {
+              let minFecesDist = 9999;
+              const nearbyFecesCandidates = getEntitiesInRadius(ent.x, ent.y, 20);
+              for (const e of nearbyFecesCandidates) {
+                if (!e.destroyed && (e.properties.resourceType === "feces" || e.properties.edible?.foodType === "feces") && isTileInClaimedZones(e.x, e.y, group.claimedZones)) {
+                  const fdist = Math.abs(e.x - ent.x) + Math.abs(e.y - ent.y);
+                  if (fdist < minFecesDist) {
+                    minFecesDist = fdist;
+                    fecesTarget = e;
+                  }
+                }
+              }
+              if (fecesTarget) {
+                ent._taskGoal = { type: "clean_feces", id: fecesTarget.id };
+              }
+            }
+
+            if (fecesTarget) {
+              chosenDx = Math.sign(fecesTarget.x - ent.x);
+              chosenDy = Math.sign(fecesTarget.y - ent.y);
+              hasIntention = true;
+            }
+          }
+
+          // --- 5.7 Civic & Idle Settler Tasks (Foraging in border zones & social visits) ---
+          if (!hasIntention && energyRatio > 0.35) {
+                // 1. Road & Street Construction (3 Initial Dirt Roads, Expansion Lanes, Inter-Village Highways)
+                const allGroups = world?.groups || (activeWorld?.groups || []);
+                const roadBlueprints = getClanRoadBlueprints(group, allGroups);
+                const unbuiltRoads = roadBlueprints.filter(bp => !isRoadTile(bp.x, bp.y));
+
+                if (unbuiltRoads.length > 0) {
+                  let closestRoad = null;
+                  let minRDist = 9999;
+                  for (const rbp of unbuiltRoads) {
+                    const rd = Math.abs(rbp.x - ent.x) + Math.abs(rbp.y - ent.y);
+                    if (rd < minRDist) {
+                      minRDist = rd;
+                      closestRoad = rbp;
+                    }
+                  }
+
+                  if (closestRoad) {
+                    if (minRDist <= 1) {
+                      const roadEnt = createRoadEntity(closestRoad.x, closestRoad.y, closestRoad.groupId ? group : null, closestRoad.isSnapPoint);
+                      entities.push(roadEnt);
+                      registerEntitySpatial(roadEnt);
+
+                      if (closestRoad.isHighway) {
+                        const nearbyAllies = getEntitiesInRadius(ent.x, ent.y, 3).filter(o =>
+                          o !== ent && !o.destroyed && o.properties?.group && o.properties.group.id !== group.id
+                        );
+                        for (const ally of nearbyAllies) {
+                          if (ent.properties?.brain?.affinities) {
+                            ent.properties.brain.affinities[ally.id] = (ent.properties.brain.affinities[ally.id] || 0) + 2;
+                          }
+                          if (ally.properties?.brain?.affinities) {
+                            ally.properties.brain.affinities[ent.id] = (ally.properties.brain.affinities[ent.id] || 0) + 2;
+                          }
+                          ent.emote = 2;
+                          ally.emote = 2;
+                        }
+                      }
+                    } else {
+                      chosenDx = Math.sign(closestRoad.x - ent.x);
+                      chosenDy = Math.sign(closestRoad.y - ent.y);
+                      hasIntention = true;
+                    }
+                  }
+                }
+
+                // 2. Foraging in Neighboring Unowned Zones (Adjacent zones not claimed by any clan)
+                if (!hasIntention && getFreeArm(ent)) {
+                  const allClaimedZones = new Set();
+                  for (const g of (world?.groups || [])) {
+                    for (const zk of (g.claimedZones || [])) allClaimedZones.add(zk);
+                  }
+
+                  const neighborUnownedZones = [];
+                  for (const zk of (group.claimedZones || [])) {
+                    const [zx, zy] = zk.split("_").map(n => parseInt(n, 10));
+                    for (const off of [{dx:1,dy:0}, {dx:-1,dy:0}, {dx:0,dy:1}, {dx:0,dy:-1}]) {
+                      const nzk = `${zx + off.dx}_${zy + off.dy}`;
+                      if (!allClaimedZones.has(nzk) && !neighborUnownedZones.includes(nzk)) {
+                        neighborUnownedZones.push(nzk);
+                      }
+                    }
+                  }
+
+                  if (neighborUnownedZones.length > 0) {
+                    const wildItems = getEntitiesInRadius(ent.x, ent.y, 40).filter(e =>
+                      !e.destroyed &&
+                      !e.properties.structure &&
+                      !e.properties.house &&
+                      !e.properties.life &&
+                      isTileInClaimedZones(e.x, e.y, neighborUnownedZones) &&
+                      (!!e.properties.edible || !!e.properties.resourceType || !!e.properties.germination || e.properties.species === "item")
+                    );
+                    if (wildItems.length > 0) {
+                      chosenDx = Math.sign(wildItems[0].x - ent.x);
+                      chosenDy = Math.sign(wildItems[0].y - ent.y);
+                      hasIntention = true;
+                    }
+                  }
+                }
+
+                // 4. Idle Social Visits to Friendly Neighboring Villages
+                if (!hasIntention && (world?.clock?.globalLight ?? 1) >= 0.50 && energyRatio > 0.60 && waterRatio > 0.50) {
+                  for (const otherGroup of (world?.groups || [])) {
+                    if (otherGroup.id !== group.id && canBuildInterVillageRoad(group, otherGroup)) {
+                      const otherWh = entities.find(e =>
+                        !e.destroyed && e.properties.warehouse?.isCompleted && isTileInClaimedZones(e.x, e.y, otherGroup.claimedZones)
+                      );
+                      if (otherWh) {
+                        const distToOtherWh = Math.abs(otherWh.x - ent.x) + Math.abs(otherWh.y - ent.y);
+                        if (distToOtherWh > 3 && distToOtherWh <= 50) {
+                          const roadPath = getPrefabricatedRoadPath(ent.x, ent.y, otherWh.x, otherWh.y, group);
+                          if (roadPath && roadPath.length > 0) {
+                            chosenDx = Math.sign(roadPath[0].x - ent.x);
+                            chosenDy = Math.sign(roadPath[0].y - ent.y);
+                          } else {
+                            chosenDx = Math.sign(otherWh.x - ent.x);
+                            chosenDy = Math.sign(otherWh.y - ent.y);
+                          }
+                          hasIntention = true;
+                          break;
+                        } else if (distToOtherWh <= 3) {
+                          const foreignNeighbors = getEntitiesInRadius(ent.x, ent.y, 4).filter(o =>
+                            o !== ent && !o.destroyed && o.properties?.group?.id === otherGroup.id
+                          );
+                          if (foreignNeighbors.length > 0) {
+                            const foreignFriend = foreignNeighbors[0];
+                            const deltaAff = (Math.random() < 0.85) ? 2 : -1;
+                            if (ent.properties?.brain?.affinities) {
+                              ent.properties.brain.affinities[foreignFriend.id] = (ent.properties.brain.affinities[foreignFriend.id] || 0) + deltaAff;
+                            }
+                            if (foreignFriend.properties?.brain?.affinities) {
+                              foreignFriend.properties.brain.affinities[ent.id] = (foreignFriend.properties.brain.affinities[ent.id] || 0) + deltaAff;
+                            }
+                            ent.emote = deltaAff > 0 ? 2 : 3;
+                            foreignFriend.emote = deltaAff > 0 ? 2 : 3;
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+      // -----------------------------------------------------------------------
+      // Priority 7: Clan Base Cohesion & Territory Tether (With Hysteresis)
+      // -----------------------------------------------------------------------
+      if (!hasIntention && ent.properties.group && entities) {
+        const group = ent.properties.group;
+        const firstZone = group.claimedZones?.[0] || "32_32";
+        const parts = firstZone.includes("_") ? firstZone.split("_") : firstZone.split(",");
+        const baseZx = parseInt(parts[0], 10) || 32;
+        const baseZy = parseInt(parts[1], 10) || 32;
+        const homeBaseX = baseZx * 8 + 4;
+        const homeBaseY = baseZy * 8 + 4;
+        const distToBase = Math.abs(ent.x - homeBaseX) + Math.abs(ent.y - homeBaseY);
+        const inClanTerritory = isTileInClaimedZones(ent.x, ent.y, group.claimedZones);
+
+        // Ensure living leaderId is tracked or auto-elected
+        const curLeaderEnt = getEntityById(group.leaderId);
+        const isLeaderLiving = (curLeaderEnt && !curLeaderEnt.destroyed);
+        if (!group.leaderId || !isLeaderLiving) {
+          const livingMems = (group.members || []).map(id => {
+            const e = getEntityById(id);
+            return (e && !e.destroyed) ? e : null;
+          }).filter(Boolean);
+          if (livingMems.length > 0) {
+            group.leaderId = livingMems[0].id;
+          }
+        }
+
+        // Hysteresis leash: Only trigger returning home if outside territory OR > 14 tiles away
+        if (!ent._returningClanBase) {
+          if (!inClanTerritory || distToBase > 14) {
+            ent._returningClanBase = true;
+          }
+        } else {
+          // Keep returning until safely inside base core (<= 4 tiles)
+          if (distToBase <= 4) {
+            ent._returningClanBase = false;
+          }
+        }
+
+        if (ent._returningClanBase) {
+          chosenDx = Math.sign(homeBaseX - ent.x);
+          chosenDy = Math.sign(homeBaseY - ent.y);
+          hasIntention = true;
+        } else {
+          // Check for Evening Social Meeting in Dining/Meeting Rooms
+          const isEvening = world?.clock ? (world.clock.globalLight < 0.50 || world.clock.hour >= 18 || world.clock.hour <= 5) : false;
+          if (isEvening && energyRatio > 0.40) {
+            const socialRoom = group.rooms?.find(r => r.type === "meeting" || r.type === "dining");
+            if (socialRoom) {
+              const rx = socialRoom.zx * 8 + 4;
+              const ry = socialRoom.zy * 8 + 4;
+              const rdist = Math.abs(rx - ent.x) + Math.abs(ry - ent.y);
+              if (rdist > 3) {
+                chosenDx = Math.sign(rx - ent.x);
+                chosenDy = Math.sign(ry - ent.y);
+                hasIntention = true;
+              }
+            }
+          }
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // Priority 7.5: Romantic Partner Tethering (One-way with Hysteresis)
+      // -----------------------------------------------------------------------
+      if (!hasIntention && ent.properties.monogamy?.partnerId && entities && energyRatio > 0.35 && waterRatio > 0.35) {
+        const p = getEntityById(ent.properties.monogamy.partnerId);
+        const partner = (p && !p.destroyed) ? p : null;
+        // Asymmetric follow to prevent mutual orbit
+        if (partner && ent.id < partner.id) {
+          const pdist = Math.abs(partner.x - ent.x) + Math.abs(partner.y - ent.y);
+          if (!ent._followingPartner) {
+            if (pdist > 8 && pdist <= 25) {
+              ent._followingPartner = true;
+            }
+          } else {
+            if (pdist <= 3 || pdist > 28) {
+              ent._followingPartner = false;
+            }
+          }
+
+          if (ent._followingPartner) {
+            chosenDx = Math.sign(partner.x - ent.x);
+            chosenDy = Math.sign(partner.y - ent.y);
+            hasIntention = true;
+          }
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // Priority 8: Wandering & Territory Demarcation (With Hysteresis)
+      // -----------------------------------------------------------------------
+      if (!hasIntention) {
+        const territoryKey = ent.properties.brain?.territoryZoneKey;
+        if (territoryKey && ent.properties.brain?.geoMemory[territoryKey]) {
+          const tGeo = ent.properties.brain.geoMemory[territoryKey];
+          const targetX = tGeo.zx * 8 + 4;
+          const targetY = tGeo.zy * 8 + 4;
+          const distToCenter = Math.abs(targetX - ent.x) + Math.abs(targetY - ent.y);
+
+          if (!ent._returningTerritory) {
+            if (distToCenter > 8) {
+              ent._returningTerritory = true;
+            }
+          } else {
+            if (distToCenter <= 3) {
+              ent._returningTerritory = false;
+            }
+          }
+
+          if (ent._returningTerritory) {
+            chosenDx = Math.sign(targetX - ent.x);
+            chosenDy = Math.sign(targetY - ent.y);
+            hasIntention = true;
+          }
+        }
+      }
+
+      if (!hasIntention) {
+        // Wandering Momentum: commit to moving in the same direction for 8-16 steps
+        if (!ent._wanderHeading || ent._wanderHeading.steps <= 0) {
+          const dirs = [
+            { dx: 0, dy: -1 }, { dx: 0, dy: 1 }, { dx: -1, dy: 0 }, { dx: 1, dy: 0 },
+            { dx: 1, dy: -1 }, { dx: 1, dy: 1 }, { dx: -1, dy: -1 }, { dx: -1, dy: 1 }
+          ];
+          let pool = dirs;
+          if (isTerrestrial && !isAquatic && world) {
+            const landDirs = dirs.filter(d => {
+              const t = world.getTile(ent.x + d.dx, ent.y + d.dy);
+              return t !== 2 && t !== 5;
+            });
+            if (landDirs.length > 0) pool = landDirs;
+          }
+          const chosen = pool[Math.floor(Math.random() * pool.length)];
+          ent._wanderHeading = {
+            dx: chosen.dx,
+            dy: chosen.dy,
+            steps: Math.floor(Math.random() * 9) + 8
+          };
+        }
+
+        ent._wanderHeading.steps--;
+        chosenDx = ent._wanderHeading.dx;
+        chosenDy = ent._wanderHeading.dy;
+      }
+
+      // Execute Movement with Land Priority, Contour Bypassing & Water Fallback
+      const mapW = (world && world.width) ? world.width : 512;
+      const mapH = (world && world.height) ? world.height : 512;
+
+      let moved = false;
+      const candidateMoves = [];
+      if (chosenDx !== 0 && chosenDy !== 0) {
+        candidateMoves.push({ dx: chosenDx, dy: chosenDy });
+        candidateMoves.push({ dx: chosenDx, dy: 0 });
+        candidateMoves.push({ dx: 0, dy: chosenDy });
+        candidateMoves.push({ dx: chosenDy, dy: -chosenDx });
+        candidateMoves.push({ dx: -chosenDy, dy: chosenDx });
+      } else if (chosenDx !== 0) {
+        candidateMoves.push({ dx: chosenDx, dy: 0 });
+        candidateMoves.push({ dx: chosenDx, dy: 1 });
+        candidateMoves.push({ dx: chosenDx, dy: -1 });
+        candidateMoves.push({ dx: 0, dy: 1 });
+        candidateMoves.push({ dx: 0, dy: -1 });
+      } else if (chosenDy !== 0) {
+        candidateMoves.push({ dx: 0, dy: chosenDy });
+        candidateMoves.push({ dx: 1, dy: chosenDy });
+        candidateMoves.push({ dx: -1, dy: chosenDy });
+        candidateMoves.push({ dx: 1, dy: 0 });
+        candidateMoves.push({ dx: -1, dy: 0 });
+      }
+
+      if (!ent._recentPositions) ent._recentPositions = [];
+
+      // Sort candidate moves: alignment with target, with heavy penalty for recently visited tiles
+      candidateMoves.sort((a, b) => {
+        const ax = ent.x + a.dx;
+        const ay = ent.y + a.dy;
+        const bx = ent.x + b.dx;
+        const by = ent.y + b.dy;
+
+        // Alignment with chosen intention
+        let aScore = (a.dx * chosenDx + a.dy * chosenDy);
+        let bScore = (b.dx * chosenDx + b.dy * chosenDy);
+
+        // Penalize tiles in recent history (index 0 is oldest, last is most recent)
+        const aRecIdx = ent._recentPositions.findIndex(p => p.x === ax && p.y === ay);
+        if (aRecIdx !== -1) {
+          aScore -= (aRecIdx + 1) * 12.0;
+        }
+
+        const bRecIdx = ent._recentPositions.findIndex(p => p.x === bx && p.y === by);
+        if (bRecIdx !== -1) {
+          bScore -= (bRecIdx + 1) * 12.0;
+        }
+
+        return bScore - aScore;
+      });
+
+      // Pass 1: Prioritize Dry Land traversal
+      if (!moved) {
+        for (const m of candidateMoves) {
+          if (m.dx === 0 && m.dy === 0) continue;
+          const tx = ent.x + m.dx;
+          const ty = ent.y + m.dy;
+
+          if (world && tx >= 0 && tx < mapW && ty >= 0 && ty < mapH) {
+            const targetTile = world.getTile(tx, ty);
+            if (targetTile !== 5) {
+              let canTraverse = false;
+              if (isFlying) {
+                canTraverse = true;
+              } else if (targetTile !== 2) {
+                // Valid Land Tile (0, 1, 3, 4)
+                canTraverse = true;
+                if (isAquatic && !isTerrestrial) {
+                  this.stepTimer = -moveInterval * 3.0; // penalty for aquatic on land
+                }
+              } else if (inWater || isAquatic) {
+                // Already in water or aquatic
+                canTraverse = true;
+                if (!isAquatic) {
+                  this.stepTimer = -moveInterval * 2.5;
+                }
+              }
+
+              if (canTraverse) {
+                const occ = getEntityAtTile(tx, ty);
+                if (occ && occ.properties.structure) {
+                  if (occ.properties.door) {
+                    if (occ.properties.door.isOpen) {
+                      // Open door can be traversed
+                    } else if (!occ.properties.door.owners || occ.properties.door.owners.length === 0 || occ.properties.door.owners.includes(ent.id)) {
+                      occ.properties.door.open();
+                    } else {
+                      canTraverse = false; // Locked for non-owner
+                    }
+                  } else {
+                    canTraverse = false; // Solid wall
+                  }
+                }
+              }
+
+              if (canTraverse) {
+                ent._recentPositions.push({ x: ent.x, y: ent.y });
+                if (ent._recentPositions.length > 6) ent._recentPositions.shift();
+                ent.x = tx;
+                ent.y = ty;
+                if (isRoadTile(tx, ty)) {
+                  this.stepTimer += moveInterval * 0.35; // +35% to +50% speed boost on roads
+                }
+                moved = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+
+      // Pass 2: Water Fallback (If no land move is available to fulfill an intention, cross water)
+      if (!moved && hasIntention && isTerrestrial && !isAquatic && !isFlying) {
+        for (const m of candidateMoves.slice(0, 3)) {
+          if (m.dx === 0 && m.dy === 0) continue;
+          const tx = ent.x + m.dx;
+          const ty = ent.y + m.dy;
+
+          if (world && tx >= 0 && tx < mapW && ty >= 0 && ty < mapH) {
+            const targetTile = world.getTile(tx, ty);
+            if (targetTile === 2) {
+              // Cross water barrier towards destination
+              ent._recentPositions.push({ x: ent.x, y: ent.y });
+              if (ent._recentPositions.length > 6) ent._recentPositions.shift();
+              ent.x = tx;
+              ent.y = ty;
+              this.stepTimer = -moveInterval * 3.0; // wading penalty
+              moved = true;
+              break;
+            }
+          }
+        }
+      }
+
+      // If creature was wandering and hit an obstacle, smoothly deflect heading
+      if (!moved && ent._wanderHeading) {
+        const prevDx = ent._wanderHeading.dx;
+        const prevDy = ent._wanderHeading.dy;
+        const perpDirs = [
+          { dx: -prevDy, dy: prevDx },
+          { dx: prevDy, dy: -prevDx },
+          { dx: -prevDx, dy: -prevDy }
+        ];
+        let defChosen = perpDirs[0];
+        if (world) {
+          for (const pd of perpDirs) {
+            const pTile = world.getTile(ent.x + pd.dx, ent.y + pd.dy);
+            if (pTile !== 5 && (isFlying || isAquatic || pTile !== 2)) {
+              defChosen = pd;
+              break;
+            }
+          }
+        }
+        ent._wanderHeading = {
+          dx: defChosen.dx,
+          dy: defChosen.dy,
+          steps: Math.floor(Math.random() * 6) + 6
+        };
+      }
+
+      // Anti-Stuck Watchdog: If creature failed to move despite an intention, break lock
+      if (!ent._locoTracker) ent._locoTracker = { lastX: ent.x, lastY: ent.y, stuckTicks: 0 };
+      if (!moved && hasIntention) {
+        ent._locoTracker.stuckTicks++;
+        if (ent._locoTracker.stuckTicks >= 2) {
+          ent._locoTracker.stuckTicks = 0;
+          const randomDirs = [
+            { dx: 1, dy: 0 }, { dx: -1, dy: 0 }, { dx: 0, dy: 1 }, { dx: 0, dy: -1 },
+            { dx: 1, dy: 1 }, { dx: -1, dy: -1 }, { dx: 1, dy: -1 }, { dx: -1, dy: 1 }
+          ].sort(() => Math.random() - 0.5);
+
+          // Try land random dirs first
+          for (const rd of randomDirs) {
+            const rx = ent.x + rd.dx;
+            const ry = ent.y + rd.dy;
+            if (world && rx >= 0 && rx < mapW && ry >= 0 && ry < mapH) {
+              const rt = world.getTile(rx, ry);
+              if (rt !== 5 && rt !== 2) {
+                ent._recentPositions.push({ x: ent.x, y: ent.y });
+                if (ent._recentPositions.length > 6) ent._recentPositions.shift();
+                ent.x = rx;
+                ent.y = ry;
+                moved = true;
+                break;
+              }
+            }
+          }
+
+          // If completely blocked by water on a peninsula, allow water escape
+          if (!moved) {
+            for (const rd of randomDirs) {
+              const rx = ent.x + rd.dx;
+              const ry = ent.y + rd.dy;
+              if (world && rx >= 0 && rx < mapW && ry >= 0 && ry < mapH) {
+                const rt = world.getTile(rx, ry);
+                if (rt !== 5) {
+                  ent._recentPositions.push({ x: ent.x, y: ent.y });
+                  if (ent._recentPositions.length > 6) ent._recentPositions.shift();
+                  ent.x = rx;
+                  ent.y = ry;
+                  this.stepTimer = -moveInterval * 3.0;
+                  moved = true;
+                  break;
+                }
+              }
+            }
+          }
+        }
+      } else {
+        ent._locoTracker.lastX = ent.x;
+        ent._locoTracker.lastY = ent.y;
+        ent._locoTracker.stuckTicks = 0;
+      }
+
+      // Opportunistic Hydration: initiate active drinking when passing near water or well
+      if (ent.properties.bladder && ent.properties.bladder.water < ent.properties.bladder.maxWater * 0.70 && world) {
+        let isNearWaterSource = false;
+        for (const off of [{dx:0,dy:0}, {dx:1,dy:0}, {dx:-1,dy:0}, {dx:0,dy:1}, {dx:0,dy:-1}]) {
+          if (world.getTile(ent.x + off.dx, ent.y + off.dy) === 2) {
+            isNearWaterSource = true;
+            break;
+          }
+        }
+        if (!isNearWaterSource && entities) {
+          for (const e of entities) {
+            if (!e.destroyed && (e.properties?.well?.isCompleted || e.properties?.isWell) && (Math.abs(e.x - ent.x) + Math.abs(e.y - ent.y) <= 1)) {
+              isNearWaterSource = true;
+              break;
+            }
+          }
+        }
+        if (isNearWaterSource) {
+          ent._drinkingTimer = 2.5;
+          ent.emote = 2; // Happy
+          ent._waterGoal = null;
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // Item Pickup / Ingestion at Current Position
+      // -----------------------------------------------------------------------
+      const tileItems = getEntitiesInRadius(ent.x, ent.y, 0);
+      for (const other of tileItems) {
+        if (other !== ent && !other.destroyed && other.x === ent.x && other.y === ent.y) {
+            // Food Consumption (Only eat if hungry, not when already full or digesting)
+            if (other.properties.edible && ent.properties.stomach && ent.properties.stomach.items.length < ent.properties.stomach.capacity) {
+              const stomachHasFood = ent.properties.stomach.items.length > 0;
+              if (energyRatio > 0.65 && stomachHasFood) {
+                continue; // Satiated, digesting existing meal
+              }
+              if (energyRatio > 0.85) {
+                continue; // Full energy, skip food
+              }
+
+              const ed = other.properties.edible;
+
+              // Never eat feces unless specifically Scatological OR in extreme starvation (vital energy <= 15%)
+              if (ed.foodType === "feces" && !ent.properties.scatological && energyRatio > 0.15) {
+                continue;
+              }
+
+              let mouthBoost = 1.0;
+              if (ent.properties.mouth && ent.properties.mouth.teethCount > 0) {
+                mouthBoost = 1.0 + (ent.properties.mouth.teethCount / ent.properties.mouth.maxTeeth) * 0.25;
+              }
+
+              let nutMultiplier = 1.0;
+              const prefs = ent.properties.brain?.preferences;
+              if (prefs) {
+                if (prefs.likes.some(l => (l.type === "part" && ed.partKey?.includes(l.value)) || (l.type === "species" && ed.sourceSpecies === l.value))) {
+                  nutMultiplier = 1.35;
+                }
+                if (prefs.dislikes.some(d => (d.type === "part" && ed.partKey?.includes(d.value)) || (d.type === "species" && ed.sourceSpecies === d.value))) {
+                  nutMultiplier = 0.65;
+                }
+              }
+
+              const finalNutrition = Math.round((ed.nutrition || 2000) * nutMultiplier * mouthBoost);
+
+              ent.properties.stomach.items.push({
+                name: other.properties.name || "Food Item",
+                nutrition: finalNutrition,
+                foodType: ed.foodType || "fruit",
+                totalTurns: ed.digestDuration || 45,
+                remainingTurns: ed.digestDuration || 45,
+                seed: ed.seed?.type === "small" ? ed.seed : null
+              });
+
+              // Dietary Hydration: juicy fruits and succulent plants hydrate the creature directly!
+              if (ent.properties.bladder && (ed.foodType === "fruit" || ed.foodType === "plant")) {
+                const waterGain = ed.foodType === "fruit" ? 220 : 100;
+                ent.properties.bladder.water = Math.min(ent.properties.bladder.maxWater, ent.properties.bladder.water + waterGain);
+              }
+
+              // Extract and save viable seed for agriculture
+              if (ed.seed) {
+                const freeArm = getFreeArm(ent);
+                if (freeArm && ent.properties.group) {
+                  freeArm.heldItem = {
+                    name: `Semente de ${ed.seed.species || "Planta"}`,
+                    resourceType: "seed",
+                    seedType: ed.seed.type || "small",
+                    seedSpecies: ed.seed.species || "oak",
+                    ownerId: ent.id
+                  };
+                } else if (Math.random() < 0.75) {
+                  const seedEnt = createSeedEntity(ent.x, ent.y, ed.seed.type || "small", ed.seed.species || "oak");
+                  entities.push(seedEnt);
+                  registerEntitySpatial(seedEnt);
+                }
+              }
+
+              // Forget from memory
+              if (ent.properties.brain?.forgetObject) {
+                ent.properties.brain.forgetObject(other.id);
+              }
+
+              // Special: Feces Consumption Dynamics
+              if (ed.foodType === "feces") {
+                const isScato = !!ent.properties.scatological;
+                if (isScato) {
+                  if (ent.properties.brain) ent.properties.brain.mood = Math.min(100, (ent.properties.brain.mood || 0) + 35);
+                } else {
+                  if (ent.properties.brain) ent.properties.brain.mood = Math.max(-100, (ent.properties.brain.mood || 0) - 50);
+                  if (Math.random() < 0.04) {
+                    ent.properties.scatological = createScatologicalProp();
+                    recordWorldEvent({
+                      type: "SPROUT",
+                      primaryEntityId: ent.id,
+                      location: { x: ent.x, y: ent.y },
+                      description: `${ent.properties.name} ate feces in desperation and acquired the bizarre Scatological trait!`,
+                      tick: currentTick,
+                      timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null
+                    });
+                  }
+                }
+
+                // Spectators reaction to eating feces
+                for (const spec of entities) {
+                  if (spec !== ent && !spec.destroyed && spec.properties.brain) {
+                    const dist = Math.abs(spec.x - ent.x) + Math.abs(spec.y - ent.y);
+                    const view = spec.properties.eye_left?.viewRange || spec.properties.eye_right?.viewRange || 8;
+                    if (dist <= view) {
+                      if (!spec.properties.brain.affinities) spec.properties.brain.affinities = {};
+                      if (spec.properties.scatological) {
+                        spec.properties.brain.affinities[ent.id] = Math.min(100, (spec.properties.brain.affinities[ent.id] || 0) + 40);
+                        recordWorldEvent({
+                          type: "RELATION",
+                          primaryEntityId: spec.id,
+                          secondaryEntityId: ent.id,
+                          location: { x: spec.x, y: spec.y },
+                          description: `${spec.properties.name} looked upon ${ent.properties.name} with genuine admiration for savoring excrement!`,
+                          tick: currentTick,
+                          timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null
+                        });
+                      } else {
+                        spec.properties.brain.affinities[ent.id] = Math.max(-100, (spec.properties.brain.affinities[ent.id] || 0) - 50);
+                        recordWorldEvent({
+                          type: "RELATION",
+                          primaryEntityId: spec.id,
+                          secondaryEntityId: ent.id,
+                          location: { x: spec.x, y: spec.y },
+                          description: `${spec.properties.name} witnessed ${ent.properties.name} eating feces with utter disgust!`,
+                          tick: currentTick,
+                          timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null
+                        });
+                      }
+                    }
+                  }
+                }
+              }
+
+              // Build detailed feed provenance message
+              const foodName = other.properties.name || "Food";
+              const provenance = ed.sourceName ? `(from ${ed.sourceName})` : "";
+              const feedMsg = `${ent.properties.name || `Entity #${ent.id}`} ate ${foodName} ${provenance} at [X: ${ent.x}, Y: ${ent.y}]!`;
+
+              // Log indexed FEED event
+              recordWorldEvent({
+                type: "FEED",
+                primaryEntityId: ent.id,
+                secondaryEntityId: other.id,
+                location: { x: ent.x, y: ent.y },
+                description: feedMsg,
+                tick: currentTick,
+                timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+                metadata: { foodName, nutrition: finalNutrition, sourceName: ed.sourceName, sourceSpecies: ed.sourceSpecies }
+              });
+
+              // Store in short-term perception memory
+              if (ent.properties.brain?.addShortTerm) {
+                ent.properties.brain.addShortTerm({
+                  type: "FEED",
+                  desc: `Ate ${foodName} ${provenance}`,
+                  location: { x: ent.x, y: ent.y }
+                });
+              }
+
+              other.destroyed = true;
+              break;
+            }
+          }
+        }
+
+        // Social Gifting: If mood is positive (>= 30), occasionally gift surplus food or non-equipped item to a close friend
+        if (ent.properties.brain?.mood >= 30 && Math.random() < 0.04) {
+          for (const [k, p] of Object.entries(ent.properties)) {
+            if (k.startsWith("arm") && p && p.heldItem) {
+              // Avoid giving away essential equipped profession tools
+              const itemType = p.heldItem.resourceType || p.heldItem.type;
+              const isEssentialTool = (p.heldItem.attackBonus > 10 || p.heldItem.miningPower || p.heldItem.constructionPower);
+              if (isEssentialTool) continue;
+
+              const nearbyFriends = getEntitiesInRadius(ent.x, ent.y, 2);
+              const friend = nearbyFriends.find(e => {
+                if (e === ent || e.destroyed || !e.properties.brain) return false;
+                if ((ent.properties.brain.affinities[e.id] || 0) < 45) return false;
+                // Bilateral gifting cooldown check
+                if (ent._socialCooldowns?.[e.id] && currentTick < ent._socialCooldowns[e.id]) return false;
+                return true;
+              });
+
+              if (friend) {
+                for (const [fk, fp] of Object.entries(friend.properties)) {
+                  if (fk.startsWith("arm") && fp && !fp.heldItem) {
+                    fp.heldItem = p.heldItem;
+                    p.heldItem = null;
+
+                    // Set bilateral cooldown of 300 ticks (prevents ping-pong item exchange)
+                    if (!ent._socialCooldowns) ent._socialCooldowns = {};
+                    if (!friend._socialCooldowns) friend._socialCooldowns = {};
+                    ent._socialCooldowns[friend.id] = currentTick + 300;
+                    friend._socialCooldowns[ent.id] = currentTick + 300;
+
+                    const affinityBoost = 20;
+                    friend.properties.brain.affinities[ent.id] = Math.min(100, (friend.properties.brain.affinities[ent.id] || 0) + affinityBoost);
+                    friend.properties.brain.mood = Math.min(100, (friend.properties.brain.mood || 0) + 15);
+                    ent.properties.brain.mood = Math.min(100, (ent.properties.brain.mood || 0) + 15);
+
+                    recordWorldEvent({
+                      type: "FEED",
+                      primaryEntityId: ent.id,
+                      secondaryEntityId: friend.id,
+                      location: { x: ent.x, y: ent.y },
+                      description: `${ent.properties.name} presenteou ${friend.properties.name} com ${fp.heldItem.name || "um item"}!`,
+                      tick: currentTick
+                    });
+                    break;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 3. Plant Ecology: Water Dependency, Surface Roots, Seeds & Fruits
+// ---------------------------------------------------------------------------
+
+export function hasNearbyWater(world, startX, startY, maxRadius = 4) {
+  if (!world) return false;
+  const w = world.width || 512;
+  const h = world.height || 512;
+  for (let dy = -maxRadius; dy <= maxRadius; dy++) {
+    for (let dx = -maxRadius; dx <= maxRadius; dx++) {
+      const tx = startX + dx;
+      const ty = startY + dy;
+      if (tx >= 0 && tx < w && ty >= 0 && ty < h) {
+        if (world.getTile(tx, ty) === 2) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+export function findNearestWaterTile(world, startX, startY, maxRadius = 14) {
+  if (!world) return null;
+  const w = world.width || 512;
+  const h = world.height || 512;
+  let closest = null;
+  let minDist = Infinity;
+
+  for (let r = 1; r <= maxRadius; r++) {
+    for (let dy = -r; dy <= r; dy++) {
+      for (let dx = -r; dx <= r; dx++) {
+        if (Math.abs(dx) === r || Math.abs(dy) === r) {
+          const tx = startX + dx;
+          const ty = startY + dy;
+          if (tx >= 0 && tx < w && ty >= 0 && ty < h) {
+            if (world.getTile(tx, ty) === 2) {
+              const dist = Math.hypot(dx, dy);
+              if (dist < minDist) {
+                minDist = dist;
+                closest = { x: tx, y: ty };
+              }
+            }
+          }
+        }
+      }
+    }
+    if (closest) break;
+  }
+  return closest;
+}
+
+export function findNearestShoreTile(world, startX, startY, maxRadius = 40) {
+  if (!world) return null;
+  const w = world.width || 512;
+  const h = world.height || 512;
+  let closest = null;
+  let minDist = Infinity;
+
+  for (let r = 1; r <= maxRadius; r++) {
+    for (let dy = -r; dy <= r; dy++) {
+      for (let dx = -r; dx <= r; dx++) {
+        if (Math.abs(dx) === r || Math.abs(dy) === r) {
+          const tx = startX + dx;
+          const ty = startY + dy;
+          if (tx >= 0 && tx < w && ty >= 0 && ty < h) {
+            const tile = world.getTile(tx, ty);
+            if (tile !== 2 && tile !== 5) {
+              if (hasNearbyWater(world, tx, ty, 1)) {
+                const dist = Math.hypot(dx, dy);
+                if (dist < minDist) {
+                  minDist = dist;
+                  closest = { x: tx, y: ty };
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    if (closest) break;
+  }
+  return closest || findNearestWaterTile(world, startX, startY, maxRadius);
+}
+
+export function findNearestLandTile(world, startX, startY, maxRadius = 30) {
+  if (!world) return null;
+  const w = world.width || 512;
+  const h = world.height || 512;
+  let closest = null;
+  let minDist = Infinity;
+
+  for (let r = 1; r <= maxRadius; r++) {
+    for (let dy = -r; dy <= r; dy++) {
+      for (let dx = -r; dx <= r; dx++) {
+        if (Math.abs(dx) === r || Math.abs(dy) === r) {
+          const tx = startX + dx;
+          const ty = startY + dy;
+          if (tx >= 0 && tx < w && ty >= 0 && ty < h) {
+            const tile = world.getTile(tx, ty);
+            if (tile !== 2 && tile !== 5) {
+              const dist = Math.hypot(dx, dy);
+              if (dist < minDist) {
+                minDist = dist;
+                closest = { x: tx, y: ty };
+              }
+            }
+          }
+        }
+      }
+    }
+    if (closest) break;
+  }
+  return closest;
+}
+
+/**
+ * Plant Life Prop (Robust Flora Metabolism)
+ */
+export function createPlantLifeProp(max = 10000, basalRate = 0.2) {
+  return {
+    energy: max * 0.8,
+    max,
+    basalRate,
+    effect(ent, dt, world) {
+      if (!world) return;
+      this.energy = Math.max(0, this.energy - dt * this.basalRate);
+    }
+  };
+}
+
+/**
+ * Photosynthesis (Daylight Energy Generation with Moisture Boost)
+ */
+export function createPhotosynthesisProp(rate = 0.5, energyPerSun = 18.0) {
+  return {
+    rate,
+    energyPerSun,
+    effect(ent, dt, world) {
+      if (!world || !ent.properties.life) return;
+
+      const sunFactor = world.sunlight !== undefined ? world.sunlight : 1.0;
+      if (sunFactor > 0.05) {
+        const hasWater = hasNearbyWater(world, ent.x, ent.y, 8);
+        const waterBoost = hasWater ? 1.5 : 1.0;
+        ent.properties.life.energy = Math.min(
+          ent.properties.life.max,
+          ent.properties.life.energy + dt * this.energyPerSun * sunFactor * waterBoost
+        );
+      }
+    }
+  };
+}
+
+/**
+ * Deep Root (Desert & Arid adaptation)
+ */
+export function createDeepRootProp(waterGain = 20.0, energyGain = 12.0) {
+  return {
+    waterGain,
+    energyGain,
+    condition: 100,
+    maxCondition: 100,
+    nutrition: 1200,
+    foodType: "plant",
+    effect(ent, dt) {
+      if (ent.properties.bladder) {
+        ent.properties.bladder.water = Math.min(
+          ent.properties.bladder.maxWater,
+          ent.properties.bladder.water + dt * this.waterGain
+        );
+      }
+      if (ent.properties.life) {
+        ent.properties.life.energy = Math.min(
+          ent.properties.life.max,
+          ent.properties.life.energy + dt * this.energyGain
+        );
+      }
+    }
+  };
+}
+
+/**
+ * Surface Roots: Deprecated / Disabled to preserve simulation performance
+ */
+export function createSurfaceRootProp() {
+  return null;
+}
+
+/**
+ * Fruiting (Generates Edible Fruits with Seeds at Low Frequency with Density Limit)
+ */
+export function createFruitingProp(interval = 40.0, seedType = "small", species = "oak", initialTimer = null) {
+  return {
+    interval,
+    seedType,
+    species,
+    timer: initialTimer !== null ? initialTimer : Math.random() * (interval * 0.95),
+    effect(ent, dt, world, entities) {
+      if (!ent.properties.life || !entities || !world) return;
+      if (ent.properties.life.energy < ent.properties.life.max * 0.20) return;
+
+      this.timer = (this.timer || 0) + dt;
+      if (this.timer >= this.interval) {
+        this.timer = 0;
+
+        // Density check: allow up to 3 fruits per tree area
+        let nearbyFruits = 0;
+        for (let i = 0; i < entities.length; i++) {
+          const e = entities[i];
+          if (!e.destroyed && e.properties?.edible?.foodType === "fruit" && Math.abs(e.x - ent.x) <= 3 && Math.abs(e.y - ent.y) <= 3) {
+            nearbyFruits++;
+            if (nearbyFruits >= 3) break;
+          }
+        }
+        if (nearbyFruits >= 3) return;
+
+        const fx = Math.max(0, Math.min(world.width - 1, ent.x + (Math.floor(Math.random() * 3) - 1)));
+        const fy = Math.max(0, Math.min(world.height - 1, ent.y + (Math.floor(Math.random() * 3) - 1)));
+
+        const fruit = createEntity(
+          {
+            name: `Ripe Fruit of ${ent.properties.name}`,
+            render: { skin: "Item_Fruit.png", color: 0xffff3250, backcolor: 0x00000000 },
+            edible: {
+              nutrition: 3500,
+              foodType: "fruit",
+              digestDuration: 90,
+              sourceName: ent.properties.name,
+              sourceSpecies: ent.properties.species,
+              seed: { type: this.seedType, species: this.species }
+            }
+          },
+          fx,
+          fy
+        );
+
+        entities.push(fruit);
+        ent.properties.life.energy -= 40;
+      }
+    }
+  };
+}
+
+/**
+ * Terrain Preference
+ */
+export function createTerrainPreferenceProp(preferred = [0], name = "Fertile Soil") {
+  return {
+    preferred,
+    preferredName: name,
+    effect(ent, dt, world) {
+      if (!world) return;
+      const currentTile = world.getTile(ent.x, ent.y);
+
+      if (!this.preferred.includes(currentTile)) {
+        if (ent.properties.life) {
+          ent.properties.life.energy = Math.max(0, ent.properties.life.energy - dt * 30.0);
+        }
+      }
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 4. Auxiliary Properties
+// ---------------------------------------------------------------------------
+
+export function createParasitesProp(rate = 1.5, stomachDrain = 300, energyDrain = 15) {
+  return {
+    rate,
+    effect(ent) {
+      if (ent.properties.stomach && ent.properties.stomach.items.length > 0) {
+        ent.properties.stomach.items[0].nutrition = Math.max(0, ent.properties.stomach.items[0].nutrition - stomachDrain);
+      }
+      if (ent.properties.life) {
+        ent.properties.life.energy = Math.max(0, ent.properties.life.energy - energyDrain);
+      }
+      if (ent.properties.brain) {
+        ent.properties.brain.condition = Math.max(0, ent.properties.brain.condition - Math.round(energyDrain * 0.3));
+      }
+    }
+  };
+}
+
+export function createRegenerationProp(rate = 1.0, amount = 30) {
+  return {
+    rate,
+    effect(ent) {
+      if (ent.properties.life && ent.properties.life.energy < ent.properties.life.max) {
+        ent.properties.life.energy = Math.min(
+          ent.properties.life.max,
+          ent.properties.life.energy + amount
+        );
+      }
+    }
+  };
+}
+
+export function createBurnProp(rate = 0.5, damage = 40) {
+  return {
+    rate,
+    effect(ent) {
+      if (ent.properties.life) {
+        ent.properties.life.energy = Math.max(0, ent.properties.life.energy - damage);
+      }
+      if (ent.properties.brain) {
+        ent.properties.brain.condition = Math.max(0, ent.properties.brain.condition - Math.round(damage * 0.35));
+      }
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 5. Procedural Creature & Species Archetype System
+// ---------------------------------------------------------------------------
+
+export function createCreatureFromArchetype(speciesKey, x, y, customOpts = {}) {
+  const normKey = (speciesKey || "human").toLowerCase();
+  const gender = customOpts.gender || rollCreatureGender();
+  const orientation = customOpts.orientation || rollCreatureOrientation();
+  const traits = customOpts.traits || rollCreatureTraits();
+  const birthDate = customOpts.birthDate || getBirthDateData(customOpts.world || null);
+
+  const isFemale = gender === "female";
+  const genitaliaType = isFemale ? "vagina" : "penis";
+
+  let entProps = {};
+  let naming = null;
+
+  // 1. HUMANOID SPECIES (Human, Elf, Dwarf, Orc, Goblin, Kobold, Lizardfolk, Catfolk, Centaur)
+  if (normKey === "human" || normKey === "elf" || normKey === "dwarf" || normKey === "orc" || normKey === "goblin" || normKey === "kobold" || normKey === "lizardfolk" || normKey === "catfolk" || normKey === "centaur") {
+    const roles = ["Builder", "Miner", "Farmer", "Crafter", "Hunter", "Explorer", "Guard", "Scholar"];
+    const chosenRole = customOpts.role || roles[Math.floor(Math.random() * roles.length)];
+    const customName = customOpts.name;
+
+    naming = customName ? { fullName: customName, surname: customName.split(" ")[1] || getRandomVocabWord() } : generateUniqueCreatureName(chosenRole, normKey);
+    usedGlobalNames.add(naming.fullName);
+
+    let skin = isFemale ? "Human_Normal_F.png" : "Human_Normal_M.png";
+    let color = 0xfff0c878;
+    let backcolor = 0xff3c2814;
+    let maxLife = 6500;
+    let iq = 18;
+    let viewRange = 9;
+    let heldWeapon = null;
+
+    if (normKey === "elf") {
+      skin = isFemale ? "Human_Archer_F.png" : "Human_Archer_M.png";
+      color = 0xffa0e678;
+      backcolor = 0xff143c14;
+      maxLife = 5800;
+      iq = 24;
+      viewRange = 12; // Keen perception
+      heldWeapon = { name: generateUniqueWeaponName("Elven Longbow"), damage: 38, isWeapon: true };
+    } else if (normKey === "dwarf") {
+      skin = "Human_Guard_U.png";
+      color = 0xffd29664;
+      backcolor = 0xff3c1e0a;
+      maxLife = 8500; // High resilience
+      iq = 18;
+      viewRange = 8;
+      heldWeapon = { name: generateUniqueWeaponName("Dwarven Pickaxe"), damage: 34, isTool: true };
+    } else if (normKey === "orc") {
+      skin = "Creature_Orc_U.png";
+      color = 0xff78b450;
+      backcolor = 0xff1e3c14;
+      maxLife = 9200; // Brute strength
+      iq = 14;
+      viewRange = 9;
+      heldWeapon = { name: generateUniqueWeaponName("Heavy Battleaxe"), damage: 45, isWeapon: true };
+    } else if (normKey === "goblin") {
+      skin = "Creature_Goblin_U.png";
+      color = 0xff78d250;
+      backcolor = 0xff283c14;
+      maxLife = 3500;
+      iq = 13;
+      viewRange = 10;
+      heldWeapon = { name: generateUniqueWeaponName("Scavenger Dagger"), damage: 24, isWeapon: true };
+    } else if (normKey === "kobold") {
+      skin = "Creature_Goblin_U.png";
+      color = 0xffe66446;
+      backcolor = 0xff3c140a;
+      maxLife = 3200;
+      iq = 14;
+      viewRange = 10;
+      heldWeapon = { name: generateUniqueWeaponName("Kobold Mining Pick"), damage: 26, isTool: true };
+    } else if (normKey === "lizardfolk") {
+      skin = "Creature_Snake_U.png";
+      color = 0xff46a064;
+      backcolor = 0xff0a3219;
+      maxLife = 7500;
+      iq = 15;
+      viewRange = 11;
+      heldWeapon = { name: generateUniqueWeaponName("Tribal Trident Spear"), damage: 40, isWeapon: true };
+    } else if (normKey === "catfolk") {
+      skin = isFemale ? "Creature_Cat_U.png" : "Creature_Cat_U.png";
+      color = 0xfff0be64;
+      backcolor = 0xff3c280a;
+      maxLife = 5200;
+      iq = 18;
+      viewRange = 12;
+      heldWeapon = { name: generateUniqueWeaponName("Feline Curved Dagger"), damage: 32, isWeapon: true };
+    } else if (normKey === "centaur") {
+      skin = "Creature_Horse_U.png";
+      color = 0xffb47846;
+      backcolor = 0xff28190a;
+      maxLife = 9000;
+      iq = 19;
+      viewRange = 13;
+      heldWeapon = { name: generateUniqueWeaponName("Centaur Heavy Composite Bow"), damage: 44, isWeapon: true };
+    } else {
+      // Human role gear
+      if (chosenRole === "Miner") {
+        skin = "Human_Guard_U.png";
+        color = 0xffdcdce6;
+        heldWeapon = { name: generateUniqueWeaponName("Iron Pickaxe"), damage: 28, isTool: true };
+      } else if (chosenRole === "Builder") {
+        color = 0xfff0c878;
+        heldWeapon = { name: generateUniqueWeaponName("Carpenter Hammer"), damage: 22, isTool: true };
+      } else if (chosenRole === "Farmer") {
+        color = 0xff82c878;
+        heldWeapon = { name: generateUniqueWeaponName("Cultivation Hoe"), damage: 18, isTool: true, toolType: "hoe" };
+      } else if (chosenRole === "Hunter" || chosenRole === "Guard") {
+        skin = isFemale ? "Human_Knight_F.png" : "Human_Knight_M.png";
+        color = 0xffc87850;
+        heldWeapon = { name: generateUniqueWeaponName("Hunting Spear"), damage: 42, isWeapon: true };
+      } else if (chosenRole === "Explorer" || chosenRole === "Scholar") {
+        skin = isFemale ? "Human_Wizard_F.png" : "Human_Wizard_M.png";
+        color = 0xff78dce6;
+        heldWeapon = { name: generateUniqueWeaponName("Walking Staff"), damage: 20, isTool: true };
+      }
+    }
+
+    entProps = {
+      name: naming.fullName,
+      surname: naming.surname,
+      species: normKey,
+      birthDate,
+      render: { skin, color, backcolor },
+      life: createLifeProp(maxLife, maxLife),
+      monogamy: createMonogamyProp(),
+      terrestrial: createTerrestrialProp(),
+      mouth: createMouthProp(32, 32),
+      communication: createCommunicationProp(1.6),
+      brain: createBrainProp(iq, { bravery: 0.7, curiosity: 0.7, aggression: normKey === "orc" ? 0.7 : 0.2 }, 1.2),
+      heart: createHeartProp(),
+      liver: createLiverProp(),
+      intestines: createIntestineProp(),
+      ear_left: createEarProp("left"),
+      ear_right: createEarProp("right"),
+      stomach: createStomachProp(4, { meat: 1.0, plant: 1.0, fruit: 1.1, organ: 0.9, bone: 0.2 }),
+      bladder: createBladderProp(1200, 1200),
+      kidney: createKidneyProp(0.75),
+      body_regen: createBodyRegenerationProp(1.0, 4, 10),
+      combat: createCombatProp(1.1, 3),
+      arm_left: createArmProp("left", 1.0, 100, 100, heldWeapon),
+      arm_right: createArmProp("right", 1.0, 100, 100),
+      leg_left: createLegProp("left", 1.0, 100, 100),
+      leg_right: createLegProp("right", 1.0, 100, 100),
+      eye_left: createEyeProp("left", viewRange),
+      eye_right: createEyeProp("right", viewRange),
+      genitalia: createGenitaliaProp(genitaliaType, false),
+      locomotion: createLocomotionProp(),
+      torso: { condition: 100, maxCondition: 100, nutrition: 2500, foodType: "meat" }
+    };
+  }
+
+  // 2. WILD FAUNA & BEAST SPECIES
+  else if (normKey === "boar") {
+    naming = generateUniqueCreatureName("Wild Boar", "boar");
+    entProps = {
+      name: naming.fullName,
+      surname: naming.surname,
+      species: "boar",
+      birthDate,
+      render: { skin: "Creature_Horse_U.png", color: 0xff8c5028, backcolor: 0xff28140a },
+      life: createLifeProp(5500, 5500),
+      terrestrial: createTerrestrialProp(),
+      mouth: createMouthProp(36, 36),
+      communication: createCommunicationProp(2.5),
+      brain: createBrainProp(11, { bravery: 0.7, curiosity: 0.6, aggression: 0.4 }, 1.0),
+      heart: createHeartProp(),
+      liver: createLiverProp(),
+      intestines: createIntestineProp(),
+      ear_left: createEarProp("left"),
+      ear_right: createEarProp("right"),
+      stomach: createStomachProp(5, { plant: 1.4, fruit: 1.3, meat: 0.5, organ: 0.8 }),
+      bladder: createBladderProp(1400, 1400),
+      kidney: createKidneyProp(0.7),
+      combat: createCombatProp(1.1, 3),
+      tusks: createArmProp("tusks", 1.2, 100, 100, { name: generateUniqueWeaponName("Boar Tusks"), damage: 32 }),
+      paw_front_left: createPawProp("front_left", 1.1, 100, 100, 0, 0, 0),
+      paw_front_right: createPawProp("front_right", 1.1, 100, 100, 0, 0, 0),
+      paw_back_left: createPawProp("back_left", 1.1, 100, 100, 0, 0, 0),
+      paw_back_right: createPawProp("back_right", 1.1, 100, 100, 0, 0, 0),
+      eye_left: createEyeProp("left", 9),
+      eye_right: createEyeProp("right", 9),
+      genitalia: createGenitaliaProp(genitaliaType),
+      locomotion: createLocomotionProp(),
+      flesh: { condition: 100, maxCondition: 100, nutrition: 3500, foodType: "meat" }
+    };
+  } else if (normKey === "deer") {
+    naming = generateUniqueCreatureName("Forest Deer", "deer");
+    entProps = {
+      name: naming.fullName,
+      surname: naming.surname,
+      species: "deer",
+      birthDate,
+      render: { skin: "Creature_Horse_U.png", color: 0xffc89650, backcolor: 0xff3c280f },
+      life: createLifeProp(4200, 4200),
+      terrestrial: createTerrestrialProp(),
+      mouth: createMouthProp(30, 30),
+      communication: createCommunicationProp(3.0),
+      brain: createBrainProp(13, { bravery: 0.2, curiosity: 0.9, aggression: 0.05 }, 1.1),
+      heart: createHeartProp(),
+      liver: createLiverProp(),
+      intestines: createIntestineProp(),
+      ear_left: createEarProp("left"),
+      ear_right: createEarProp("right"),
+      stomach: createStomachProp(4, { plant: 1.5, fruit: 1.4, meat: 0.0 }),
+      bladder: createBladderProp(1100, 1100),
+      kidney: createKidneyProp(0.7),
+      combat: createCombatProp(0.8, 2),
+      paw_front_left: createPawProp("front_left", 1.3, 100, 100, 0, 0, 0),
+      paw_front_right: createPawProp("front_right", 1.3, 100, 100, 0, 0, 0),
+      paw_back_left: createPawProp("back_left", 1.3, 100, 100, 0, 0, 0),
+      paw_back_right: createPawProp("back_right", 1.3, 100, 100, 0, 0, 0),
+      eye_left: createEyeProp("left", 11),
+      eye_right: createEyeProp("right", 11),
+      genitalia: createGenitaliaProp(genitaliaType),
+      locomotion: createLocomotionProp(),
+      flesh: { condition: 100, maxCondition: 100, nutrition: 2600, foodType: "meat" }
+    };
+  } else if (normKey === "spider") {
+    naming = generateUniqueCreatureName("Giant Spider", "spider");
+    entProps = {
+      name: naming.fullName,
+      surname: naming.surname,
+      species: "spider",
+      birthDate,
+      render: { skin: "Creature_Spider_U.png", color: 0xff3c3c46, backcolor: 0xff141419 },
+      life: createLifeProp(3600, 3600),
+      terrestrial: createTerrestrialProp(),
+      mouth: createMouthProp(30, 30),
+      communication: createCommunicationProp(4.0),
+      brain: createBrainProp(11, { bravery: 0.8, curiosity: 0.5, aggression: 0.85 }, 0.9),
+      heart: createHeartProp(),
+      intestines: createIntestineProp(),
+      stomach: createStomachProp(2, { meat: 1.5, organ: 1.4 }),
+      bladder: createBladderProp(700, 700),
+      kidney: createKidneyProp(0.6),
+      combat: createCombatProp(1.2, 2),
+      fangs: createArmProp("fangs", 1.2, 100, 100, { name: generateUniqueWeaponName("Venomous Fangs"), damage: 38 }),
+      leg_left: createLegProp("legs_left", 1.2, 100, 100),
+      leg_right: createLegProp("legs_right", 1.2, 100, 100),
+      eye_left: createEyeProp("left", 11),
+      eye_right: createEyeProp("right", 11),
+      genitalia: createGenitaliaProp(genitaliaType),
+      locomotion: createLocomotionProp(),
+      flesh: { condition: 100, maxCondition: 100, nutrition: 1500, foodType: "meat" }
+    };
+  } else if (normKey === "wolf") {
+    naming = generateUniqueCreatureName("Dire Wolf", "wolf");
+    entProps = {
+      name: naming.fullName,
+      surname: naming.surname,
+      species: "wolf",
+      birthDate,
+      render: { skin: "Creature_Wolf_U.png", color: 0xffc8c8dc, backcolor: 0xff28283c },
+      life: createLifeProp(4500, 4500),
+      terrestrial: createTerrestrialProp(),
+      mouth: createMouthProp(42, 42),
+      communication: createCommunicationProp(2.5),
+      brain: createBrainProp(14, { bravery: 0.8, curiosity: 0.7, aggression: 0.7 }, 1.1),
+      heart: createHeartProp(),
+      liver: createLiverProp(),
+      intestines: createIntestineProp(),
+      ear_left: createEarProp("left"),
+      ear_right: createEarProp("right"),
+      stomach: createStomachProp(3, { meat: 1.4, plant: 0.1, fruit: 0.3, organ: 1.3, bone: 0.6 }),
+      bladder: createBladderProp(1000, 1000),
+      kidney: createKidneyProp(0.7),
+      body_regen: createBodyRegenerationProp(1.0, 4, 9),
+      combat: createCombatProp(1.0, 3),
+      paw_front_left: createPawProp("front_left", 1.1, 100, 100, 4, 4, 24),
+      paw_front_right: createPawProp("front_right", 1.1, 100, 100, 4, 4, 24),
+      paw_back_left: createPawProp("back_left", 1.1, 100, 100, 4, 4, 24),
+      paw_back_right: createPawProp("back_right", 1.1, 100, 100, 4, 4, 24),
+      eye_left: createEyeProp("left", 12),
+      eye_right: createEyeProp("right", 12),
+      genitalia: createGenitaliaProp(genitaliaType),
+      locomotion: createLocomotionProp(),
+      flesh: { condition: 100, maxCondition: 100, nutrition: 2200, foodType: "meat" }
+    };
+  } else if (normKey === "bear") {
+    naming = generateUniqueCreatureName("Grizzly Bear", "bear");
+    entProps = {
+      name: naming.fullName,
+      surname: naming.surname,
+      species: "bear",
+      birthDate,
+      render: { skin: "Creature_Bear_U.png", color: 0xff965a28, backcolor: 0xff32190a },
+      life: createLifeProp(12000, 12000),
+      terrestrial: createTerrestrialProp(),
+      aquatic: createAquaticProp(),
+      mouth: createMouthProp(42, 42),
+      communication: createCommunicationProp(3.0),
+      brain: createBrainProp(16, { bravery: 0.9, curiosity: 0.6, aggression: 0.6 }, 1.3),
+      heart: createHeartProp(),
+      liver: createLiverProp(),
+      intestines: createIntestineProp(),
+      ear_left: createEarProp("left"),
+      ear_right: createEarProp("right"),
+      stomach: createStomachProp(6, { meat: 1.3, plant: 0.9, fruit: 1.4, organ: 1.2, bone: 0.5 }),
+      bladder: createBladderProp(2200, 2200),
+      kidney: createKidneyProp(0.75),
+      body_regen: createBodyRegenerationProp(1.0, 6, 11),
+      combat: createCombatProp(1.2, 3),
+      paw_front_left: createPawProp("front_left", 1.4, 100, 100, 5, 5, 32),
+      paw_front_right: createPawProp("front_right", 1.4, 100, 100, 5, 5, 32),
+      paw_back_left: createPawProp("back_left", 1.3, 100, 100, 5, 5, 32),
+      paw_back_right: createPawProp("back_right", 1.3, 100, 100, 5, 5, 32),
+      eye_left: createEyeProp("left", 10),
+      eye_right: createEyeProp("right", 10),
+      genitalia: createGenitaliaProp(genitaliaType),
+      locomotion: createLocomotionProp(),
+      flesh: { condition: 100, maxCondition: 100, nutrition: 6000, foodType: "meat" }
+    };
+  } else if (normKey === "cat") {
+    naming = generateUniqueCreatureName("Wild Feline", "cat");
+    entProps = {
+      name: naming.fullName,
+      surname: naming.surname,
+      species: "cat",
+      birthDate,
+      render: { skin: "Creature_Cat_U.png", color: 0xfff0b464, backcolor: 0xff321e0f },
+      life: createLifeProp(3500, 3500),
+      terrestrial: createTerrestrialProp(),
+      mouth: createMouthProp(30, 30),
+      communication: createCommunicationProp(3.0),
+      brain: createBrainProp(12, { bravery: 0.4, curiosity: 0.9, aggression: 0.3 }, 1.0),
+      stomach: createStomachProp(2, { meat: 1.3, plant: 0.2, fruit: 0.5, organ: 1.4, bone: 0.4 }),
+      bladder: createBladderProp(600, 600),
+      kidney: createKidneyProp(0.6),
+      body_regen: createBodyRegenerationProp(1.0, 3, 8),
+      combat: createCombatProp(1.0, 2),
+      paw_front_left: createPawProp("front_left", 1.0, 100, 100, 4, 4, 14),
+      paw_front_right: createPawProp("front_right", 1.0, 100, 100, 4, 4, 14),
+      paw_back_left: createPawProp("back_left", 1.0, 100, 100, 4, 4, 14),
+      paw_back_right: createPawProp("back_right", 1.0, 100, 100, 4, 4, 14),
+      eye_left: createEyeProp("left", 10),
+      eye_right: createEyeProp("right", 10),
+      genitalia: createGenitaliaProp(genitaliaType),
+      locomotion: createLocomotionProp(),
+      flesh: { condition: 100, maxCondition: 100, nutrition: 1800, foodType: "meat" }
+    };
+    if (customOpts.infected) {
+      entProps.parasites = createParasitesProp(1.5);
+    }
+  } else if (normKey === "bat") {
+    naming = generateUniqueCreatureName("Cave Bat", "bat");
+    entProps = {
+      name: naming.fullName,
+      surname: naming.surname,
+      species: "bat",
+      birthDate,
+      render: { skin: "Creature_Bat_U.png", color: 0xffb496dc, backcolor: 0xff281e3c },
+      life: createLifeProp(2000, 2000),
+      flying: createFlyingProp(2.2),
+      terrestrial: createTerrestrialProp(),
+      mouth: createMouthProp(20, 20),
+      communication: createCommunicationProp(2.5),
+      wings: createWingsProp(1.0, 100, 100, 15.0),
+      brain: createBrainProp(10, { bravery: 0.3, curiosity: 0.8, aggression: 0.2 }, 0.8),
+      stomach: createStomachProp(2, { meat: 0.5, fruit: 1.4, organ: 1.0 }),
+      bladder: createBladderProp(450, 450),
+      kidney: createKidneyProp(0.6),
+      paw_back_left: createPawProp("back_left", 0.9, 100, 100, 3, 3, 12),
+      paw_back_right: createPawProp("back_right", 0.9, 100, 100, 3, 3, 12),
+      eye_left: createEyeProp("left", 12),
+      eye_right: createEyeProp("right", 12),
+      genitalia: createGenitaliaProp(genitaliaType),
+      locomotion: createLocomotionProp(),
+      flesh: { condition: 100, maxCondition: 100, nutrition: 800, foodType: "meat" }
+    };
+  } else if (normKey === "serpent") {
+    naming = generateUniqueCreatureName("Abyssal Serpent", "serpent");
+    entProps = {
+      name: naming.fullName,
+      surname: naming.surname,
+      species: "serpent",
+      birthDate,
+      render: { skin: "Creature_Snake_U.png", color: 0xff32c8d2, backcolor: 0xff0a2832 },
+      life: createLifeProp(8000, 8000),
+      aquatic: createAquaticProp(),
+      mouth: createMouthProp(60, 60),
+      communication: createCommunicationProp(3.5),
+      brain: createBrainProp(14, { bravery: 0.7, curiosity: 0.6, aggression: 0.7 }, 1.2),
+      stomach: createStomachProp(4, { meat: 1.4, organ: 1.3, bone: 0.4 }),
+      bladder: createBladderProp(2000, 2000),
+      kidney: createKidneyProp(0.5),
+      body_regen: createBodyRegenerationProp(1.0, 5, 9),
+      combat: createCombatProp(1.1, 3),
+      tail: { condition: 100, maxCondition: 100, nutrition: 3000, foodType: "meat" },
+      eye_left: createEyeProp("left", 11),
+      eye_right: createEyeProp("right", 11),
+      genitalia: createGenitaliaProp(genitaliaType),
+      locomotion: createLocomotionProp(),
+      flesh: { condition: 100, maxCondition: 100, nutrition: 4000, foodType: "meat" }
+    };
+  } else if (normKey === "dragon") {
+    naming = generateUniqueCreatureName("Ancient Wyrm", "dragon");
+    entProps = {
+      name: naming.fullName,
+      surname: naming.surname,
+      species: "dragon",
+      birthDate,
+      render: { skin: "Creature_Dragon_U.png", color: 0xffff4646, backcolor: 0xff3c0f0f },
+      life: createLifeProp(30000, 30000),
+      flying: createFlyingProp(2.5),
+      terrestrial: createTerrestrialProp(),
+      mouth: createMouthProp(80, 80),
+      communication: createCommunicationProp(2.0),
+      brain: createBrainProp(24, { bravery: 1.0, curiosity: 0.4, aggression: 0.9 }, 1.8),
+      stomach: createStomachProp(8, { meat: 1.5, plant: 0.1, fruit: 0.2, organ: 1.5, bone: 1.0 }),
+      bladder: createBladderProp(3500, 3500),
+      kidney: createKidneyProp(0.8),
+      body_regen: createBodyRegenerationProp(1.0, 8, 12),
+      combat: createCombatProp(1.0, 4),
+      wings: createWingsProp(1.5, 100, 100, 22.0),
+      paw_front_left: createPawProp("front_left", 1.5, 100, 100, 5, 5, 42),
+      paw_front_right: createPawProp("front_right", 1.5, 100, 100, 5, 5, 42),
+      paw_back_left: createPawProp("back_left", 1.5, 100, 100, 5, 5, 42),
+      paw_back_right: createPawProp("back_right", 1.5, 100, 100, 5, 5, 42),
+      eye_left: createEyeProp("left", 15),
+      eye_right: createEyeProp("right", 15),
+      genitalia: createGenitaliaProp(genitaliaType),
+      regeneration: createRegenerationProp(1.0, 35),
+      locomotion: createLocomotionProp(),
+      dragon_flesh: { condition: 100, maxCondition: 100, nutrition: 10000, foodType: "meat" }
+    };
+  } else if (normKey === "capybara") {
+    naming = generateUniqueCreatureName("Capivara Mansa", "capybara");
+    entProps = {
+      name: naming.fullName,
+      surname: naming.surname,
+      species: "capybara",
+      birthDate,
+      render: { skin: "Creature_Horse_U.png", color: 0xffa57846, backcolor: 0xff28190a },
+      life: createLifeProp(3800, 3800),
+      terrestrial: createTerrestrialProp(),
+      aquatic: createAquaticProp(),
+      mouth: createMouthProp(28, 28),
+      communication: createCommunicationProp(4.0),
+      brain: createBrainProp(8, { bravery: 0.2, curiosity: 0.9, aggression: 0.02 }, 1.0),
+      stomach: createStomachProp(4, { plant: 1.6, fruit: 1.4, meat: 0.0 }),
+      bladder: createBladderProp(1200, 1200),
+      kidney: createKidneyProp(0.7),
+      paw_front_left: createPawProp("front_left", 1.0, 100, 100, 0, 0, 0),
+      paw_front_right: createPawProp("front_right", 1.0, 100, 100, 0, 0, 0),
+      paw_back_left: createPawProp("back_left", 1.0, 100, 100, 0, 0, 0),
+      paw_back_right: createPawProp("back_right", 1.0, 100, 100, 0, 0, 0),
+      eye_left: createEyeProp("left", 9),
+      eye_right: createEyeProp("right", 9),
+      genitalia: createGenitaliaProp(genitaliaType),
+      locomotion: createLocomotionProp(),
+      flesh: { condition: 100, maxCondition: 100, nutrition: 3200, foodType: "meat" }
+    };
+  } else if (normKey === "cow") {
+    naming = generateUniqueCreatureName("Vaca Leiteira", "cow");
+    entProps = {
+      name: naming.fullName,
+      surname: naming.surname,
+      species: "cow",
+      birthDate,
+      render: { skin: "Creature_Horse_U.png", color: 0xffe6e6dc, backcolor: 0xff1e1e28 },
+      life: createLifeProp(6000, 6000),
+      terrestrial: createTerrestrialProp(),
+      mouth: createMouthProp(32, 32),
+      communication: createCommunicationProp(3.5),
+      brain: createBrainProp(7, { bravery: 0.2, curiosity: 0.4, aggression: 0.05 }, 0.9),
+      stomach: createStomachProp(6, { plant: 1.8, fruit: 1.2, meat: 0.0 }),
+      bladder: createBladderProp(2500, 2500),
+      kidney: createKidneyProp(0.7),
+      paw_front_left: createPawProp("front_left", 1.2, 100, 100, 0, 0, 0),
+      paw_front_right: createPawProp("front_right", 1.2, 100, 100, 0, 0, 0),
+      paw_back_left: createPawProp("back_left", 1.2, 100, 100, 0, 0, 0),
+      paw_back_right: createPawProp("back_right", 1.2, 100, 100, 0, 0, 0),
+      eye_left: createEyeProp("left", 8),
+      eye_right: createEyeProp("right", 8),
+      genitalia: createGenitaliaProp(genitaliaType),
+      locomotion: createLocomotionProp(),
+      flesh: { condition: 100, maxCondition: 100, nutrition: 4500, foodType: "meat" }
+    };
+  } else if (normKey === "chicken") {
+    naming = generateUniqueCreatureName("Galinha Caipira", "chicken");
+    entProps = {
+      name: naming.fullName,
+      surname: naming.surname,
+      species: "chicken",
+      birthDate,
+      render: { skin: "Creature_Bat_U.png", color: 0xfff0c832, backcolor: 0xff64280a },
+      life: createLifeProp(1200, 1200),
+      terrestrial: createTerrestrialProp(),
+      mouth: createMouthProp(16, 16),
+      communication: createCommunicationProp(2.0),
+      brain: createBrainProp(6, { bravery: 0.1, curiosity: 0.9, aggression: 0.05 }, 0.8),
+      stomach: createStomachProp(2, { plant: 1.4, fruit: 1.5, meat: 0.2 }),
+      bladder: createBladderProp(400, 400),
+      kidney: createKidneyProp(0.5),
+      beak: createArmProp("beak", 0.6, 100, 100, { name: "Bico", damage: 6 }),
+      paw_back_left: createPawProp("back_left", 0.7, 100, 100, 2, 2, 6),
+      paw_back_right: createPawProp("back_right", 0.7, 100, 100, 2, 2, 6),
+      eye_left: createEyeProp("left", 9),
+      eye_right: createEyeProp("right", 9),
+      genitalia: createGenitaliaProp(genitaliaType),
+      locomotion: createLocomotionProp(),
+      flesh: { condition: 100, maxCondition: 100, nutrition: 800, foodType: "meat" }
+    };
+  } else if (normKey === "duck") {
+    naming = generateUniqueCreatureName("Pato Selvagem", "duck");
+    entProps = {
+      name: naming.fullName,
+      surname: naming.surname,
+      species: "duck",
+      birthDate,
+      render: { skin: "Creature_Bat_U.png", color: 0xff46aa78, backcolor: 0xff143c28 },
+      life: createLifeProp(1500, 1500),
+      terrestrial: createTerrestrialProp(),
+      aquatic: createAquaticProp(),
+      mouth: createMouthProp(16, 16),
+      communication: createCommunicationProp(2.5),
+      brain: createBrainProp(6, { bravery: 0.2, curiosity: 0.9, aggression: 0.02 }, 0.9),
+      stomach: createStomachProp(2, { plant: 1.5, fruit: 1.4, meat: 0.4 }),
+      bladder: createBladderProp(500, 500),
+      kidney: createKidneyProp(0.5),
+      paw_back_left: createPawProp("back_left", 0.7, 100, 100, 2, 2, 6),
+      paw_back_right: createPawProp("back_right", 0.7, 100, 100, 2, 2, 6),
+      eye_left: createEyeProp("left", 10),
+      eye_right: createEyeProp("right", 10),
+      genitalia: createGenitaliaProp(genitaliaType),
+      locomotion: createLocomotionProp(),
+      flesh: { condition: 100, maxCondition: 100, nutrition: 900, foodType: "meat" }
+    };
+  } else if (normKey === "frog") {
+    naming = generateUniqueCreatureName("Sapo Cururu", "frog");
+    entProps = {
+      name: naming.fullName,
+      surname: naming.surname,
+      species: "frog",
+      birthDate,
+      render: { skin: "Creature_Snake_U.png", color: 0xff50c850, backcolor: 0xff143c14 },
+      life: createLifeProp(1400, 1400),
+      terrestrial: createTerrestrialProp(),
+      aquatic: createAquaticProp(),
+      mouth: createMouthProp(18, 18),
+      communication: createCommunicationProp(3.0),
+      brain: createBrainProp(6, { bravery: 0.1, curiosity: 0.8, aggression: 0.05 }, 0.8),
+      stomach: createStomachProp(2, { meat: 1.2, plant: 0.8, fruit: 0.5 }),
+      bladder: createBladderProp(450, 450),
+      kidney: createKidneyProp(0.5),
+      paw_front_left: createPawProp("front_left", 0.7, 100, 100, 0, 0, 0),
+      paw_front_right: createPawProp("front_right", 0.7, 100, 100, 0, 0, 0),
+      paw_back_left: createPawProp("back_left", 1.0, 100, 100, 0, 0, 0),
+      paw_back_right: createPawProp("back_right", 1.0, 100, 100, 0, 0, 0),
+      eye_left: createEyeProp("left", 10),
+      eye_right: createEyeProp("right", 10),
+      genitalia: createGenitaliaProp(genitaliaType),
+      locomotion: createLocomotionProp(),
+      flesh: { condition: 100, maxCondition: 100, nutrition: 600, foodType: "meat" }
+    };
+  } else if (normKey === "rabbit") {
+    naming = generateUniqueCreatureName("Coelho Veloz", "rabbit");
+    entProps = {
+      name: naming.fullName,
+      surname: naming.surname,
+      species: "rabbit",
+      birthDate,
+      render: { skin: "Creature_Cat_U.png", color: 0xffeae0d0, backcolor: 0xff3c281e },
+      life: createLifeProp(1800, 1800),
+      terrestrial: createTerrestrialProp(),
+      mouth: createMouthProp(20, 20),
+      communication: createCommunicationProp(3.5),
+      brain: createBrainProp(8, { bravery: 0.1, curiosity: 0.95, aggression: 0.01 }, 1.3),
+      stomach: createStomachProp(2, { plant: 1.6, fruit: 1.5, meat: 0.0 }),
+      bladder: createBladderProp(450, 450),
+      kidney: createKidneyProp(0.6),
+      paw_front_left: createPawProp("front_left", 0.8, 100, 100, 0, 0, 0),
+      paw_front_right: createPawProp("front_right", 0.8, 100, 100, 0, 0, 0),
+      paw_back_left: createPawProp("back_left", 1.2, 100, 100, 0, 0, 0),
+      paw_back_right: createPawProp("back_right", 1.2, 100, 100, 0, 0, 0),
+      eye_left: createEyeProp("left", 11),
+      eye_right: createEyeProp("right", 11),
+      genitalia: createGenitaliaProp(genitaliaType),
+      locomotion: createLocomotionProp(),
+      flesh: { condition: 100, maxCondition: 100, nutrition: 1100, foodType: "meat" }
+    };
+  } else {
+    naming = generateUniqueCreatureName("Creature", normKey);
+    entProps = {
+      name: naming.fullName,
+      surname: naming.surname,
+      species: normKey,
+      birthDate,
+      render: { skin: "Human_Normal_M.png", color: 0xffdcdce6, backcolor: 0xff1e283c },
+      life: createLifeProp(5000, 5000),
+      terrestrial: createTerrestrialProp(),
+      mouth: createMouthProp(30, 30),
+      communication: createCommunicationProp(1.5),
+      brain: createBrainProp(15, { bravery: 0.5, curiosity: 0.5, aggression: 0.3 }, 1.0),
+      stomach: createStomachProp(4, { meat: 1.0, plant: 1.0, fruit: 1.0, organ: 1.0 }),
+      bladder: createBladderProp(3000, 3000),
+      kidney: createKidneyProp(0.7),
+      eye_left: createEyeProp("left", 8),
+      eye_right: createEyeProp("right", 8),
+      genitalia: createGenitaliaProp(genitaliaType),
+      locomotion: createLocomotionProp(),
+      flesh: { condition: 100, maxCondition: 100, nutrition: 2000, foodType: "meat" }
+    };
+  }
+
+  // Apply procedural sexual orientation
+  if (orientation === "bisexual") entProps.bisexual = createBisexualProp();
+  else if (orientation === "homosexual") entProps.homosexual = createHomosexualProp();
+
+  // Apply procedural traits
+  for (const [tKey, tVal] of Object.entries(traits)) {
+    if (tVal) entProps[tKey] = true;
+  }
+
+  // Apply randomized personality perks
+  if (entProps.life) {
+    applyRandomPersonalityPerks(entProps, isFemale);
+  }
+
+  return createEntity(entProps, x, y);
+}
+
+export function createElf(x, y, opts = {}) {
+  return createCreatureFromArchetype("elf", x, y, opts);
+}
+
+export function createDwarf(x, y, opts = {}) {
+  return createCreatureFromArchetype("dwarf", x, y, opts);
+}
+
+export function createOrc(x, y, opts = {}) {
+  return createCreatureFromArchetype("orc", x, y, opts);
+}
+
+export function createBoar(x, y, opts = {}) {
+  return createCreatureFromArchetype("boar", x, y, opts);
+}
+
+export function createDeer(x, y, opts = {}) {
+  return createCreatureFromArchetype("deer", x, y, opts);
+}
+
+export function createSpider(x, y, opts = {}) {
+  return createCreatureFromArchetype("spider", x, y, opts);
+}
+
+export function createHuman(x, y, opts = {}) {
+  return createCreatureFromArchetype("human", x, y, opts);
+}
+
+export function createKnight(x, y, gender = null) {
+  return createCreatureFromArchetype("human", x, y, { role: "Guard", gender });
+}
+
+export function createArcher(x, y, gender = null) {
+  return createCreatureFromArchetype("elf", x, y, { role: "Hunter", gender });
+}
+
+export function createCat(x, y, infected = false) {
+  return createCreatureFromArchetype("cat", x, y, { infected });
+}
+
+export function createWolf(x, y) {
+  return createCreatureFromArchetype("wolf", x, y);
+}
+
+export function createBear(x, y) {
+  return createCreatureFromArchetype("bear", x, y);
+}
+
+export function createGoblin(x, y) {
+  return createCreatureFromArchetype("goblin", x, y);
+}
+
+export function createBat(x, y) {
+  return createCreatureFromArchetype("bat", x, y);
+}
+
+export function createSeaSerpent(x, y) {
+  return createCreatureFromArchetype("serpent", x, y);
+}
+
+export function createDragon(x, y) {
+  return createCreatureFromArchetype("dragon", x, y);
+}
+
+export function createCapybara(x, y, opts = {}) {
+  return createCreatureFromArchetype("capybara", x, y, opts);
+}
+
+export function createCow(x, y, opts = {}) {
+  return createCreatureFromArchetype("cow", x, y, opts);
+}
+
+export function createChicken(x, y, opts = {}) {
+  return createCreatureFromArchetype("chicken", x, y, opts);
+}
+
+export function createDuck(x, y, opts = {}) {
+  return createCreatureFromArchetype("duck", x, y, opts);
+}
+
+export function createFrog(x, y, opts = {}) {
+  return createCreatureFromArchetype("frog", x, y, opts);
+}
+
+export function createRabbit(x, y, opts = {}) {
+  return createCreatureFromArchetype("rabbit", x, y, opts);
+}
+
+export function createKobold(x, y, opts = {}) {
+  return createCreatureFromArchetype("kobold", x, y, opts);
+}
+
+export function createLizardfolk(x, y, opts = {}) {
+  return createCreatureFromArchetype("lizardfolk", x, y, opts);
+}
+
+export function createCatfolk(x, y, opts = {}) {
+  return createCreatureFromArchetype("catfolk", x, y, opts);
+}
+
+export function createCentaur(x, y, opts = {}) {
+  return createCreatureFromArchetype("centaur", x, y, opts);
+}
+
+/**
+ * Seed Germination (Slow natural germination with spatial spacing constraints)
+ */
+export function createSeedGerminationProp(species = "oak", checkInterval = 4.0, sproutChance = 0.35) {
+  return {
+    timer: 0,
+    species,
+    checkInterval,
+    sproutChance,
+    effect(ent, dt, world, entities) {
+      if (ent.destroyed || !world || !entities) return;
+
+      this.timer = (this.timer || 0) + dt;
+      if (this.timer >= this.checkInterval) {
+        this.timer = 0;
+
+        // Density & Spacing Clearance: Allow plant growth if no tree on exact tile
+        for (let i = 0; i < entities.length; i++) {
+          const e = entities[i];
+          if (!e.destroyed && e.id !== ent.id && (e.properties?.photosynthesis || e.properties?.deep_root || e.properties?.species === "oak" || e.properties?.species === "willow" || e.properties?.species === "cactus" || e.properties?.species === "pine" || e.properties?.species === "berry" || e.properties?.species === "lichen")) {
+            if (e.x === ent.x && e.y === ent.y) {
+              return; // Exact tile occupied
+            }
+          }
+        }
+
+        const tile = world.getTile(ent.x, ent.y);
+        const isSuitable =
+          (this.species === "cactus" && (tile === 3 || tile === 0)) ||
+          (this.species === "lichen" && (tile === 4 || tile === 1)) ||
+          (this.species === "pine" && (tile === 0 || tile === 4 || tile === 1)) ||
+          (tile === 0 || tile === 3);
+
+        if (isSuitable && Math.random() < this.sproutChance) {
+          let newPlant = null;
+          if (this.species === "willow") {
+            newPlant = createWillowTree(ent.x, ent.y);
+          } else if (this.species === "pine") {
+            newPlant = createPineTree(ent.x, ent.y);
+          } else if (this.species === "cactus") {
+            newPlant = createCactus(ent.x, ent.y);
+          } else if (this.species === "berry") {
+            newPlant = createBerryBush(ent.x, ent.y);
+          } else if (this.species === "lichen") {
+            newPlant = createAlpineShrub(ent.x, ent.y);
+          } else {
+            newPlant = createOakTree(ent.x, ent.y);
+          }
+
+          ent.destroyed = true;
+          if (entities && newPlant) {
+            entities.push(newPlant);
+            registerEntitySpatial(newPlant);
+            recordWorldEvent({
+              type: "SPROUT",
+              primaryEntityId: newPlant.id,
+              secondaryEntityId: ent.id,
+              location: { x: ent.x, y: ent.y },
+              description: `A wild seed germinated into ${newPlant.properties.name}!`,
+              tick: currentTick,
+              timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null,
+              metadata: { species: this.species }
+            });
+          }
+        }
+      }
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 6. Biome-Specific Flora and Fauna Prefabs
+// ---------------------------------------------------------------------------
+
+export function createCactus(x, y) {
+  return createEntity(
+    {
+      name: generateUniqueFloraName("Desert Cactus", "cactus"),
+      species: "cactus",
+      render: { skin: "Feature_Tree_Pine.png", color: 0xff50c850, backcolor: 0xff28501e },
+      life: createLifeProp(8000, 8000, 0.04),
+      bladder: createBladderProp(12000, 12000),
+      deep_root: createDeepRootProp(22.0, 14.0),
+      photosynthesis: createPhotosynthesisProp(0.2, 38.0),
+      fruiting: createFruitingProp(180.0, "large", "cactus"),
+      terrain_pref: createTerrainPreferenceProp([3], "Arid Desert Sand"),
+      plant_flesh: { nutrition: 1600, foodType: "plant" }
+    },
+    x,
+    y
+  );
+}
+
+export function createScorpion(x, y) {
+  const naming = generateUniqueCreatureName("Dune Scorpion", "scorpion");
+  return createEntity(
+    {
+      name: naming.fullName,
+      surname: naming.surname,
+      species: "scorpion",
+      render: { skin: "Creature_Spider_U.png", color: 0xffe6b432, backcolor: 0xff3c2805 },
+      life: createLifeProp(3800, 3800),
+      terrestrial: createTerrestrialProp(),
+      communication: createCommunicationProp(4.0),
+      brain: createBrainProp(12, { bravery: 0.7, curiosity: 0.6, aggression: 0.8 }, 1.0),
+      stomach: createStomachProp(2, { meat: 1.4, organ: 1.2, plant: 0.1 }),
+      bladder: createBladderProp(1800, 1800),
+      kidney: createKidneyProp(0.5),
+      combat: createCombatProp(1.1, 2),
+      arm_left: createArmProp("pincher", 1.1, 100, 100, { name: generateUniqueWeaponName("Crushing Pincer"), damage: 32 }),
+      arm_right: createArmProp("stinger", 1.2, 100, 100, { name: generateUniqueWeaponName("Venomous Stinger"), damage: 46 }),
+      leg_left: createLegProp("legs_left", 1.2, 100, 100),
+      leg_right: createLegProp("legs_right", 1.2, 100, 100),
+      terrain_pref: createTerrainPreferenceProp([3], "Desert Sand"),
+      locomotion: createLocomotionProp(),
+      carapace: { condition: 100, maxCondition: 100, defense: 25, nutrition: 800, foodType: "bone" },
+      flesh: { condition: 100, maxCondition: 100, nutrition: 1500, foodType: "meat" }
+    },
+    x,
+    y
+  );
+}
+
+export function createLizard(x, y) {
+  const naming = generateUniqueCreatureName("Sand Lizard", "lizard");
+  return createEntity(
+    {
+      name: naming.fullName,
+      surname: naming.surname,
+      species: "lizard",
+      render: { skin: "Creature_Snake_U.png", color: 0xffd2c850, backcolor: 0xff32280a },
+      life: createLifeProp(2400, 2400),
+      terrestrial: createTerrestrialProp(),
+      mouth: createMouthProp(24, 24),
+      communication: createCommunicationProp(3.5),
+      brain: createBrainProp(10, { bravery: 0.3, curiosity: 0.8, aggression: 0.2 }, 0.9),
+      stomach: createStomachProp(2, { meat: 1.1, fruit: 1.3, plant: 0.8 }),
+      bladder: createBladderProp(1200, 1200),
+      kidney: createKidneyProp(0.6),
+      paw_front_left: createPawProp("front_left", 1.1, 100, 100, 3, 3, 12),
+      paw_front_right: createPawProp("front_right", 1.1, 100, 100, 3, 3, 12),
+      paw_back_left: createPawProp("back_left", 1.1, 100, 100, 3, 3, 12),
+      paw_back_right: createPawProp("back_right", 1.1, 100, 100, 3, 3, 12),
+      terrain_pref: createTerrainPreferenceProp([3, 0], "Sand and Soil"),
+      locomotion: createLocomotionProp(),
+      flesh: { condition: 100, maxCondition: 100, nutrition: 900, foodType: "meat" }
+    },
+    x,
+    y
+  );
+}
+
+export function createAlpineShrub(x, y) {
+  return createEntity(
+    {
+      name: generateUniqueFloraName("Rock Lichen", "lichen"),
+      species: "lichen",
+      render: { skin: "Feature_Flower.png", color: 0xffb4c8a0, backcolor: 0xff283228 },
+      life: createLifeProp(4500, 4500, 0.04),
+      bladder: createBladderProp(2500, 2500),
+      photosynthesis: createPhotosynthesisProp(0.25, 26.0),
+      terrain_pref: createTerrainPreferenceProp([4, 1], "Rocky Ground and Mountain"),
+      plant_flesh: { nutrition: 800, foodType: "plant" }
+    },
+    x,
+    y
+  );
+}
+
+export function createMountainGoat(x, y) {
+  const naming = generateUniqueCreatureName("Mountain Goat", "goat");
+  return createEntity(
+    {
+      name: naming.fullName,
+      surname: naming.surname,
+      species: "goat",
+      render: { skin: "Creature_Bear_U.png", color: 0xffe6e6dc, backcolor: 0xff3c3c3c },
+      life: createLifeProp(5200, 5200),
+      terrestrial: createTerrestrialProp(),
+      mouth: createMouthProp(32, 32),
+      communication: createCommunicationProp(2.5),
+      brain: createBrainProp(14, { bravery: 0.6, curiosity: 0.7, aggression: 0.4 }, 1.1),
+      stomach: createStomachProp(4, { plant: 1.4, fruit: 1.0, meat: 0.1 }),
+      bladder: createBladderProp(2500, 2500),
+      kidney: createKidneyProp(0.7),
+      combat: createCombatProp(1.0, 3),
+      horns: createArmProp("horns", 1.2, 100, 100, { name: generateUniqueWeaponName("Mountain Horns"), damage: 38 }),
+      paw_front_left: createPawProp("front_left", 1.2, 100, 100, 0, 0, 0),
+      paw_front_right: createPawProp("front_right", 1.2, 100, 100, 0, 0, 0),
+      paw_back_left: createPawProp("back_left", 1.2, 100, 100, 0, 0, 0),
+      paw_back_right: createPawProp("back_right", 1.2, 100, 100, 0, 0, 0),
+      terrain_pref: createTerrainPreferenceProp([4, 1, 0], "Mountains and Crags"),
+      locomotion: createLocomotionProp(),
+      flesh: { condition: 100, maxCondition: 100, nutrition: 2600, foodType: "meat" }
+    },
+    x,
+    y
+  );
+}
+
+export function createOakTree(x, y) {
+  return createEntity(
+    {
+      name: generateUniqueFloraName("Ancestral Oak", "oak"),
+      species: "oak",
+      render: { skin: "Feature_Tree_Full.png", color: 0xff78dc5a, backcolor: 0xff284619 },
+      life: createLifeProp(12000, 12000, 0.08),
+      bladder: createBladderProp(6000, 6000),
+      deep_root: createDeepRootProp(20.0, 12.0),
+      photosynthesis: createPhotosynthesisProp(0.3, 35.0),
+      fruiting: createFruitingProp(35.0, "large", "oak"),
+      terrain_pref: createTerrainPreferenceProp([0], "Fertile Land"),
+      wood: { nutrition: 2000, foodType: "plant" }
+    },
+    x,
+    y
+  );
+}
+
+export function createWillowTree(x, y) {
+  return createEntity(
+    {
+      name: generateUniqueFloraName("River Willow", "willow"),
+      species: "willow",
+      render: { skin: "Feature_Tree_Pine.png", color: 0xff64c850, backcolor: 0xff1e3c1e },
+      life: createLifeProp(9000, 9000, 0.08),
+      bladder: createBladderProp(4000, 4000),
+      photosynthesis: createPhotosynthesisProp(0.3, 30.0),
+      fruiting: createFruitingProp(30.0, "small", "willow"),
+      terrain_pref: createTerrainPreferenceProp([0, 2], "Riverbank / Moist Soil"),
+      wood: { nutrition: 1500, foodType: "plant" }
+    },
+    x,
+    y
+  );
+}
+
+export function createPineTree(x, y) {
+  return createEntity(
+    {
+      name: generateUniqueFloraName("Highland Pine", "pine"),
+      species: "pine",
+      render: { skin: "Feature_Tree_Pine.png", color: 0xff3c8250, backcolor: 0xff0f2814 },
+      life: createLifeProp(11000, 11000, 0.08),
+      bladder: createBladderProp(5000, 5000),
+      deep_root: createDeepRootProp(18.0, 14.0),
+      photosynthesis: createPhotosynthesisProp(0.3, 32.0),
+      fruiting: createFruitingProp(32.0, "large", "pine"),
+      terrain_pref: createTerrainPreferenceProp([0, 1], "Soil and Mountain"),
+      wood: { nutrition: 1800, foodType: "plant" }
+    },
+    x,
+    y
+  );
+}
+
+export function createBerryBush(x, y) {
+  return createEntity(
+    {
+      name: generateUniqueFloraName("Berry Bush", "berry"),
+      species: "berry",
+      render: { skin: "Feature_Bush.png", color: 0xff48c85a, backcolor: 0xff143c14 },
+      life: createLifeProp(5000, 5000, 0.08),
+      bladder: createBladderProp(3000, 3000),
+      deep_root: createDeepRootProp(12.0, 8.0),
+      photosynthesis: createPhotosynthesisProp(0.3, 28.0),
+      fruiting: createFruitingProp(22.0, "small", "berry"),
+      terrain_pref: createTerrainPreferenceProp([0], "Fertile Soil"),
+      wood: { nutrition: 800, foodType: "plant" }
+    },
+    x,
+    y
+  );
+}
+
+export function createWaterLily(x, y) {
+  return createEntity(
+    {
+      name: generateUniqueFloraName("Aquatic Water Lily", "waterlily"),
+      species: "waterlily",
+      render: { skin: "Feature_Flower.png", color: 0xff50dca0, backcolor: 0xff0f3c28 },
+      life: createLifeProp(5000, 5000, 0.05),
+      bladder: createBladderProp(4000, 4000),
+      deep_root: createDeepRootProp(20.0, 10.0),
+      photosynthesis: createPhotosynthesisProp(0.2, 30.0),
+      terrain_pref: createTerrainPreferenceProp([2], "Water Only"),
+      plant_flesh: { nutrition: 900, foodType: "plant" }
+    },
+    x,
+    y
+  );
+}
+
+export function createSeaweed(x, y) {
+  return createEntity(
+    {
+      name: generateUniqueFloraName("Underwater Seaweed", "seaweed"),
+      species: "seaweed",
+      render: { skin: "Item_Leaf.png", color: 0xff32b478, backcolor: 0xff0a321e },
+      life: createLifeProp(4000, 4000, 0.05),
+      bladder: createBladderProp(3000, 3000),
+      photosynthesis: createPhotosynthesisProp(0.1, 25.0),
+      terrain_pref: createTerrainPreferenceProp([2], "Ocean Water"),
+      edible: { nutrition: 3000, foodType: "plant", digestDuration: 80 }
+    },
+    x,
+    y
+  );
+}
+
+export function createFruit(x, y, seedType = "large", species = "oak") {
+  let fruitName = "Fruit";
+  if (species === "cactus") fruitName = "Dragon Fruit / Cactus Pear";
+  else if (species === "willow") fruitName = "Willow Fig";
+  else if (species === "pine") fruitName = "Pine Cone Fruit";
+  else fruitName = "Acorn / Oak Fruit";
+
+  return createEntity(
+    {
+      name: fruitName,
+      render: { skin: "Item_Fruit.png", color: species === "cactus" ? 0xfffa5078 : 0xfffaa03c, backcolor: 0xff46230a },
+      edible: {
+        nutrition: species === "cactus" ? 4500 : 3800,
+        foodType: "fruit",
+        digestDuration: 90,
+        sourceName: species === "cactus" ? "Desert Cactus" : (species === "willow" ? "Willow" : (species === "pine" ? "Pine" : "Oak")),
+        sourceSpecies: species,
+        seed: { type: seedType, species }
+      },
+      lifespan: createLifespanProp(1800.0) // Lasts > 1 in-game day (30 hours)
+    },
+    x,
+    y
+  );
+}
+
+export function createSeedEntity(x, y, seedType = "large", species = "oak") {
+  let seedName = `${species} Seed`;
+  let seedSkin = "Other_Water.png"; // Teardrop seed / acorn shape
+  let seedColor = 0xffc88c50; // Acorn golden brown
+
+  if (species === "cactus") {
+    seedName = "Cactus Seed";
+    seedSkin = "Feature_Pebbles.png";
+    seedColor = 0xff50c850;
+  } else if (species === "lichen") {
+    seedName = "Lichen Spore";
+    seedSkin = "Item_Herb.png";
+    seedColor = 0xffa0dc78;
+  } else if (species === "willow") {
+    seedName = "Willow Seed";
+    seedSkin = "Item_Leaf.png";
+    seedColor = 0xff64b450;
+  } else if (species === "pine") {
+    seedName = "Pine Nut";
+    seedSkin = "Feature_Pebbles.png";
+    seedColor = 0xff966432;
+  } else {
+    seedName = "Oak Acorn";
+    seedSkin = "Other_Water.png";
+    seedColor = 0xffc88c50;
+  }
+
+  return createEntity(
+    {
+      name: seedName,
+      render: { skin: seedSkin, color: seedColor, backcolor: 0x00000000 },
+      germination: createSeedGerminationProp(species, 5.0, 0.40),
+      edible: { nutrition: 600, foodType: "plant", digestDuration: 20 },
+      lifespan: createLifespanProp(1800.0) // Lasts > 1 in-game day (30 hours)
+    },
+    x,
+    y
+  );
+}
+
+export function createPoopEntity(x, y, seed = null) {
+  const poop = createEntity(
+    {
+      name: seed ? `Feces with Seed (${seed.species})` : "Excrement / Feces",
+      resourceType: "feces",
+      render: { skin: "Item_Nugget.png", color: 0xff643c14, backcolor: 0x00000000 },
+      fertilizer: { quality: 1.0 },
+      edible: { nutrition: 900, foodType: "feces", digestDuration: 40 },
+      lifespan: createLifespanProp(90.0) // Reduced lifespan for excrement (1.5 game hours)
+    },
+    x,
+    y
+  );
+
+  if (seed && seed.type === "small") {
+    poop.properties.germination = createSeedGerminationProp(seed.species, 30.0, 0.02);
+  }
+
+  return poop;
+}
+
+// ---------------------------------------------------------------------------
+// 6. Founding Human Archetypes (Miner, Builder, Crafter, Farmer, Matriarch, Hunter, Explorer)
+// ---------------------------------------------------------------------------
+
+export function createHumanMiner(x, y, name = null) {
+  const ent = createCreatureFromArchetype("human", x, y, { role: "Miner", name });
+  ent.properties.group_member = createGroupMemberProp();
+  return ent;
+}
+
+export function createHumanBuilder(x, y, name = null) {
+  const ent = createCreatureFromArchetype("human", x, y, { role: "Builder", name });
+  ent.properties.group_member = createGroupMemberProp();
+  return ent;
+}
+
+export function createHumanCrafter(x, y, name = null) {
+  const ent = createCreatureFromArchetype("human", x, y, { role: "Crafter", name });
+  ent.properties.group_member = createGroupMemberProp();
+  return ent;
+}
+
+export function createHumanFarmer(x, y, name = null) {
+  const ent = createCreatureFromArchetype("human", x, y, { role: "Farmer", name });
+  ent.properties.group_member = createGroupMemberProp();
+  return ent;
+}
+
+export function createHumanMatriarch(x, y, name = null) {
+  const ent = createCreatureFromArchetype("human", x, y, { role: "Matriarch", gender: "female", name });
+  ent.properties.group_member = createGroupMemberProp();
+  return ent;
+}
+
+export function createHumanHunter(x, y, name = null) {
+  const ent = createCreatureFromArchetype("human", x, y, { role: "Hunter", name });
+  ent.properties.group_member = createGroupMemberProp();
+  return ent;
+}
+
+export function createHumanExplorer(x, y, name = null) {
+  const ent = createCreatureFromArchetype("human", x, y, { role: "Explorer", name });
+  ent.properties.group_member = createGroupMemberProp();
+  return ent;
+}
+
+/**
+ * Spawns an Embark Party of 7 intelligent settlers belonging to a newly formed Clan,
+ * equipped with starter supplies, mutual clan affinity, and claims.
+ * Supports diverse species themes: Dwarven, Elven, Orcish, Goblin, Lizardfolk, Multi-Species, etc.
+ */
+export function createEmbarkParty(centerX, centerY, world, entities, customOpts = {}) {
+  const THEMES = [
+    "diverse", "dwarf", "elf", "orc", "goblin", "lizardfolk", "human", "catfolk", "centaur", "random"
+  ];
+  const theme = customOpts.theme || THEMES[Math.floor(Math.random() * THEMES.length)];
+  let clanName = customOpts.name || gerarNomeGrupo();
+
+  const allSpecies = ["human", "dwarf", "elf", "orc", "goblin", "kobold", "lizardfolk", "catfolk", "centaur"];
+  const roles = ["Builder", "Miner", "Farmer", "Crafter", "Hunter", "Matriarch", "Guard"];
+
+  let partyPlan = [];
+
+  if (theme === "dwarf") {
+    clanName = clanName.replace(/Clã|Tribo/g, "Clã Anão").replace(/Reino/g, "Bastião dos Anões");
+    partyPlan = [
+      { species: "dwarf", role: "Miner" },
+      { species: "dwarf", role: "Builder" },
+      { species: "dwarf", role: "Crafter" },
+      { species: "dwarf", role: "Guard" },
+      { species: "dwarf", role: "Farmer" },
+      { species: "dwarf", role: "Matriarch", gender: "female" },
+      { species: "dwarf", role: "Hunter" }
+    ];
+  } else if (theme === "elf") {
+    clanName = clanName.replace(/Clã|Tribo/g, "Bosque Élfico").replace(/Reino/g, "Santuário Élfico");
+    partyPlan = [
+      { species: "elf", role: "Farmer" },
+      { species: "elf", role: "Hunter" },
+      { species: "elf", role: "Builder" },
+      { species: "elf", role: "Guard" },
+      { species: "elf", role: "Crafter" },
+      { species: "elf", role: "Matriarch", gender: "female" },
+      { species: "elf", role: "Explorer" }
+    ];
+  } else if (theme === "orc") {
+    clanName = clanName.replace(/Clã|Tribo/g, "Horda Orc").replace(/Reino/g, "Fortaleza Orc");
+    partyPlan = [
+      { species: "orc", role: "Hunter" },
+      { species: "orc", role: "Guard" },
+      { species: "orc", role: "Builder" },
+      { species: "orc", role: "Miner" },
+      { species: "orc", role: "Crafter" },
+      { species: "orc", role: "Matriarch", gender: "female" },
+      { species: "orc", role: "Farmer" }
+    ];
+  } else if (theme === "goblin") {
+    clanName = clanName.replace(/Clã|Tribo/g, "Bando Goblin").replace(/Reino/g, "Toca Goblin");
+    partyPlan = [
+      { species: "goblin", role: "Crafter" },
+      { species: "kobold", role: "Miner" },
+      { species: "goblin", role: "Builder" },
+      { species: "goblin", role: "Hunter" },
+      { species: "kobold", role: "Farmer" },
+      { species: "goblin", role: "Matriarch", gender: "female" },
+      { species: "goblin", role: "Guard" }
+    ];
+  } else if (theme === "lizardfolk") {
+    clanName = clanName.replace(/Clã|Tribo/g, "Tribo dos Homens-Lagarto");
+    partyPlan = [
+      { species: "lizardfolk", role: "Hunter" },
+      { species: "lizardfolk", role: "Farmer" },
+      { species: "lizardfolk", role: "Builder" },
+      { species: "lizardfolk", role: "Guard" },
+      { species: "lizardfolk", role: "Crafter" },
+      { species: "lizardfolk", role: "Matriarch", gender: "female" },
+      { species: "lizardfolk", role: "Miner" }
+    ];
+  } else if (theme === "catfolk") {
+    clanName = clanName.replace(/Clã|Tribo/g, "Orgulho Felino");
+    partyPlan = [
+      { species: "catfolk", role: "Hunter" },
+      { species: "catfolk", role: "Explorer" },
+      { species: "catfolk", role: "Builder" },
+      { species: "catfolk", role: "Crafter" },
+      { species: "catfolk", role: "Farmer" },
+      { species: "catfolk", role: "Matriarch", gender: "female" },
+      { species: "catfolk", role: "Guard" }
+    ];
+  } else if (theme === "centaur") {
+    clanName = clanName.replace(/Clã|Tribo/g, "Nômades Centauros");
+    partyPlan = [
+      { species: "centaur", role: "Hunter" },
+      { species: "centaur", role: "Explorer" },
+      { species: "centaur", role: "Builder" },
+      { species: "elf", role: "Farmer" },
+      { species: "centaur", role: "Guard" },
+      { species: "centaur", role: "Matriarch", gender: "female" },
+      { species: "elf", role: "Crafter" }
+    ];
+  } else if (theme === "random") {
+    clanName = `Expedição ${gerarNomeGrupo()}`;
+    partyPlan = roles.map(r => ({
+      species: allSpecies[Math.floor(Math.random() * allSpecies.length)],
+      role: r,
+      gender: r === "Matriarch" ? "female" : (Math.random() < 0.5 ? "male" : "female")
+    }));
+  } else {
+    // Multi-Species Cosmopolitan Expedition
+    partyPlan = [
+      { species: "human", role: "Builder" },
+      { species: "dwarf", role: "Miner" },
+      { species: "elf", role: "Farmer" },
+      { species: "catfolk", role: "Crafter" },
+      { species: "orc", role: "Hunter" },
+      { species: "human", role: "Matriarch", gender: "female" },
+      { species: "lizardfolk", role: "Guard" }
+    ];
+  }
+
+  const SURNAMES = ["Silveira", "Rocha", "Barros", "Prado", "Montes", "Ramos", "Torres", "Valente", "Carvalho", "Alba", "Ferreira", "Macedo", "Gouveia", "Freitas", "Machado", "Fontes", "Martelo-de-Ferro", "Folha-Verde", "Presa-de-Lobo", "Canto-da-Lua", "Pedra-Funda"];
+  const surname = SURNAMES[Math.floor(Math.random() * SURNAMES.length)];
+
+  const members = [];
+  const offsets = [
+    { dx: 0, dy: 0 },
+    { dx: 1, dy: 0 },
+    { dx: -1, dy: 0 },
+    { dx: 0, dy: 1 },
+    { dx: 0, dy: -1 },
+    { dx: 1, dy: 1 },
+    { dx: -1, dy: 1 }
+  ];
+
+  for (let i = 0; i < partyPlan.length; i++) {
+    const off = offsets[i] || { dx: 0, dy: 0 };
+    let px = centerX + off.dx;
+    let py = centerY + off.dy;
+    if (world && !world.isWalkable(px, py)) {
+      px = centerX;
+      py = centerY;
+    }
+    const plan = partyPlan[i];
+    const ent = createCreatureFromArchetype(plan.species, px, py, { role: plan.role, gender: plan.gender, world });
+    ent.properties.surname = surname;
+    members.push(ent);
+    if (entities && !entities.includes(ent)) entities.push(ent);
+  }
+
+  // Create new unique Clan
+  const founder = members[0];
+  const zx0 = Math.floor(centerX / currentZoneSize);
+  const zy0 = Math.floor(centerY / currentZoneSize);
+  const clan = createGroup(clanName, founder, [zx0, zy0]);
+  clan.members = members.map(m => m.id);
+
+  for (const m of members) {
+    m.properties.group = clan;
+    m.properties.group_member = createGroupMemberProp();
+    if (m.properties.brain) {
+      if (!m.properties.brain.affinities) m.properties.brain.affinities = {};
+      for (const peer of members) {
+        if (peer.id !== m.id) {
+          m.properties.brain.affinities[peer.id] = 40;
+        }
+      }
+    }
+  }
+
+  // Set up personal / couple residential storage rooms for settlers
+  clan.rooms = [
+    { id: 1, type: "residential", zx: Math.floor(centerX / currentZoneSize), zy: Math.floor(centerY / currentZoneSize), name: `Quarto do Líder (${founder.properties.name})`, assignedMembers: [founder.id] },
+    { id: 2, type: "storage", zx: Math.floor(centerX / currentZoneSize), zy: Math.floor(centerY / currentZoneSize), name: "Depósito Geral do Clã", assignedMembers: [] },
+    { id: 3, type: "dining", zx: Math.floor(centerX / currentZoneSize), zy: Math.floor(centerY / currentZoneSize), name: "Refeitório do Clã", assignedMembers: [] },
+    { id: 4, type: "meeting", zx: Math.floor(centerX / currentZoneSize), zy: Math.floor(centerY / currentZoneSize), name: "Sala de Reunião", assignedMembers: [] }
+  ];
+
+  for (let i = 1; i < members.length; i++) {
+    const m = members[i];
+    clan.rooms.push({
+      id: clan.rooms.length + 1,
+      type: "residential",
+      zx: Math.floor(centerX / currentZoneSize),
+      zy: Math.floor(centerY / currentZoneSize),
+      name: `Quarto de ${m.properties.name}`,
+      assignedMembers: [m.id]
+    });
+  }
+
+  // Spawn starter stockpile resources for Praça & initial construction (9 wood, 8 stone, seeds, food)
+  if (entities) {
+    const starterItems = [
+      createWoodItem(centerX + 1, centerY - 1),
+      createWoodItem(centerX + 2, centerY),
+      createWoodItem(centerX + 2, centerY - 1),
+      createWoodItem(centerX + 1, centerY - 2),
+      createWoodItem(centerX + 2, centerY - 2),
+      createWoodItem(centerX + 3, centerY - 1),
+      createWoodItem(centerX + 3, centerY),
+      createWoodItem(centerX + 3, centerY - 2),
+      createWoodItem(centerX + 1, centerY + 1),
+      createStoneItem(centerX - 1, centerY - 1),
+      createStoneItem(centerX - 2, centerY),
+      createStoneItem(centerX - 2, centerY - 1),
+      createStoneItem(centerX - 1, centerY - 2),
+      createStoneItem(centerX - 2, centerY - 2),
+      createStoneItem(centerX - 3, centerY - 1),
+      createStoneItem(centerX - 3, centerY),
+      createStoneItem(centerX - 3, centerY - 2),
+      createSeedEntity(centerX, centerY + 2, "large", "oak"),
+      createFruit(centerX + 1, centerY + 2, "large", "oak"),
+      createFruit(centerX - 1, centerY + 2, "large", "oak")
+    ];
+    for (const item of starterItems) {
+      entities.push(item);
+      registerEntitySpatial(item);
+    }
+  }
+
+  // Record World Events for all founding settlers
+  recordWorldEvent({
+    type: "BIRTH",
+    primaryEntityId: founder.id,
+    location: { x: centerX, y: centerY },
+    description: `O clã "${clanName}" desembarcou e estabeleceu seu assentamento em [X: ${centerX}, Y: ${centerY}]!`,
+    tick: currentTick,
+    timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null
+  });
+
+  for (const m of members) {
+    if (m !== founder) {
+      recordWorldEvent({
+        type: "BIRTH",
+        primaryEntityId: m.id,
+        location: { x: m.x, y: m.y },
+        description: `${m.properties.name} juntou-se à expedição pioneira do clã "${clanName}"!`,
+        tick: currentTick,
+        timestamp: world?.clock ? { day: world.clock.day, hour: world.clock.hour, minute: world.clock.minute } : null
+      });
+    }
+  }
+
+  return { clan, members };
+}
+
+/**
+ * Rebinds simulation effect methods on an entity deserialized from a save file
+ */
+export function rebindEntityMethods(ent) {
+  if (!ent || !ent.properties) return ent;
+  const p = ent.properties;
+
+  if (p.life) {
+    const dummy = createLifeProp(p.life.max || 100, p.life.energy || 100);
+    for (const [k, fn] of Object.entries(dummy)) {
+      if (typeof fn === "function") p.life[k] = fn;
+    }
+  }
+  if (p.stomach) {
+    const dummy = createStomachProp(p.stomach.capacity || 4, p.stomach.preferences || {});
+    for (const [k, fn] of Object.entries(dummy)) {
+      if (typeof fn === "function") p.stomach[k] = fn;
+    }
+  }
+  if (p.brain) {
+    const dummy = createBrainProp(p.brain.iq || 25, p.brain.personality || {});
+    for (const [k, fn] of Object.entries(dummy)) {
+      if (typeof fn === "function") p.brain[k] = fn;
+    }
+    if (!p.brain.objectMemory) p.brain.objectMemory = [];
+    if (!p.brain.memories) p.brain.memories = [];
+    if (!p.brain.affinities) p.brain.affinities = {};
+    if (!p.brain.geoMemory) p.brain.geoMemory = {};
+  }
+  if (p.locomotion) {
+    const dummy = createLocomotionProp();
+    for (const [k, fn] of Object.entries(dummy)) {
+      if (typeof fn === "function") p.locomotion[k] = fn;
+    }
+  }
+  if (p.combat) {
+    const dummy = createCombatProp();
+    for (const [k, fn] of Object.entries(dummy)) {
+      if (typeof fn === "function") p.combat[k] = fn;
+    }
+  }
+  if (p.communication) {
+    const dummy = createCommunicationProp();
+    for (const [k, fn] of Object.entries(dummy)) {
+      if (typeof fn === "function") p.communication[k] = fn;
+    }
+  }
+  if (p.body_regen) {
+    const dummy = createBodyRegenerationProp();
+    for (const [k, fn] of Object.entries(dummy)) {
+      if (typeof fn === "function") p.body_regen[k] = fn;
+    }
+  }
+  if (p.tree) {
+    const dummy = createOakTree(0, 0).properties.tree;
+    if (dummy) {
+      for (const [k, fn] of Object.entries(dummy)) {
+        if (typeof fn === "function") p.tree[k] = fn;
+      }
+    }
+  }
+  if (p.group_member) {
+    const dummy = createGroupMemberProp();
+    for (const [k, fn] of Object.entries(dummy)) {
+      if (typeof fn === "function") p.group_member[k] = fn;
+    }
+  }
+  if (p.door) {
+    const dummy = createDoorEntity(0, 0).properties.door;
+    for (const [k, fn] of Object.entries(dummy)) {
+      if (typeof fn === "function") p.door[k] = fn;
+    }
+  }
+
+  // Rebind amputated limb stump bleed effects
+  for (const [k, v] of Object.entries(p)) {
+    if (k.startsWith("amputated_") && v && !v.effect) {
+      v.effect = function(e, dt) {
+        if (e.properties.life) {
+          e.properties.life.energy = Math.max(0, e.properties.life.energy - dt * (this.bleedRate || 18.0));
+        }
+        if (e.properties.brain) {
+          e.properties.brain.condition = Math.max(0, e.properties.brain.condition - dt * ((this.bleedRate || 18.0) * 0.2));
+        }
+      };
+    }
+  }
+
+  return ent;
+}
